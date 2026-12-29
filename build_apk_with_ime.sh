@@ -4,7 +4,13 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
 NDK_DIR="${ANDROID_NDK_ROOT:-$ANDROID_HOME/ndk/26.1.10909125}"
-BUILD_TOOLS="$ANDROID_HOME/build-tools/33.0.2"
+if [[ -d "$ANDROID_HOME/build-tools/35.0.0" ]]; then
+    BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+elif [[ -d "$ANDROID_HOME/build-tools/34.0.0" ]]; then
+    BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+else
+    BUILD_TOOLS="$ANDROID_HOME/build-tools/33.0.2"
+fi
 ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
 KEYSTORE="${HOME}/.android/debug.keystore"
 OUT_DIR="$PROJECT_DIR/target/release/apk"
@@ -29,7 +35,8 @@ javac --release 8 \
     -d "$WORK_DIR/classes" \
     "$PROJECT_DIR/android_java/com/langram/app/LangramIme.java" \
     "$PROJECT_DIR/android_java/com/langram/app/LangramNotify.java" \
-    "$PROJECT_DIR/android_java/com/langram/app/LangramBgService.java"
+    "$PROJECT_DIR/android_java/com/langram/app/LangramBgService.java" \
+    "$PROJECT_DIR/android_java/com/langram/app/LangramPickerActivity.java"
 
 "$BUILD_TOOLS/d8" \
     --min-api 24 \

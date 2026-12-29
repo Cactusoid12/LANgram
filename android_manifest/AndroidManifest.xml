@@ -16,6 +16,7 @@
 
     <application
         android:debuggable="false"
+        android:enableOnBackInvokedCallback="false"
         android:hasCode="true"
         android:icon="@mipmap/ic_launcher"
         android:label="LANgram">
@@ -32,9 +33,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name="com.langram.app.LangramPickerActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <service
             android:name="com.langram.app.LangramBgService"
             android:exported="false"
-            android:stopWithTask="false" />
+            android:stopWithTask="true" />
     </application>
 </manifest>

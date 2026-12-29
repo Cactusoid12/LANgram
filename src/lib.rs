@@ -1,4 +1,5 @@
 pub mod app;
+pub mod emoji;
 pub mod net;
 
 #[cfg(target_os = "android")]
@@ -162,6 +163,36 @@ mod android_helpers {
         }
     }
 
+    pub fn stop_bg_service(app: &AndroidApp) {
+        if let Some(cls_ref) = load_app_class(app, "com.langram.app.LangramBgService") {
+            let _ = with_env_and_activity(app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let _ = env.call_static_method(
+                    cls,
+                    "stop",
+                    "(Landroid/app/Activity;)V",
+                    &[JValue::Object(activity)],
+                );
+                Some(())
+            });
+        }
+    }
+
+    pub fn hide_ime(app: &AndroidApp) {
+        if let Some(cls_ref) = load_app_class(app, "com.langram.app.LangramIme") {
+            let _ = with_env_and_activity(app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let _ = env.call_static_method(
+                    cls,
+                    "hide",
+                    "(Landroid/app/Activity;)V",
+                    &[JValue::Object(activity)],
+                );
+                Some(())
+            });
+        }
+    }
+
     pub struct AndroidNotifier {
         app: AndroidApp,
         notify_class: Option<GlobalRef>,
@@ -211,12 +242,18 @@ mod android_helpers {
     pub struct AndroidNativeIme {
         app: AndroidApp,
         ime_class: Option<GlobalRef>,
+        picker_class: Option<GlobalRef>,
     }
 
     impl AndroidNativeIme {
         pub fn new(app: AndroidApp) -> Self {
             let ime_class = load_app_class(&app, "com.langram.app.LangramIme");
-            Self { app, ime_class }
+            let picker_class = load_app_class(&app, "com.langram.app.LangramPickerActivity");
+            Self {
+                app,
+                ime_class,
+                picker_class,
+            }
         }
     }
 
@@ -274,6 +311,56 @@ mod android_helpers {
                 );
                 Some(())
             });
+        }
+
+        fn move_to_background(&self) {
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let _ = env.call_method(
+                    activity,
+                    "moveTaskToBack",
+                    "(Z)Z",
+                    &[JValue::Bool(1)],
+                );
+                Some(())
+            });
+        }
+
+        fn pick_avatar(&self) {
+            let Some(cls_ref) = &self.picker_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let _ = env.call_static_method(
+                    cls,
+                    "launch",
+                    "(Landroid/app/Activity;)V",
+                    &[JValue::Object(activity)],
+                );
+                Some(())
+            });
+        }
+
+        fn poll_picked_avatar(&self) -> Option<std::path::PathBuf> {
+            let cls_ref = self.picker_class.as_ref()?;
+            with_env_and_activity(&self.app, |env, _activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let obj = env
+                    .call_static_method(cls, "pollPickedPath", "()Ljava/lang/String;", &[])
+                    .ok()?
+                    .l()
+                    .ok()?;
+                if obj.is_null() {
+                    return None;
+                }
+                let jstr = JString::from(obj);
+                let s: String = env.get_string(&jstr).ok()?.into();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(s))
+                }
+            })
         }
 
         fn poll(&self) -> Option<NativeImePoll> {
@@ -353,6 +440,7 @@ fn android_main(app: android_activity::AndroidApp) {
         })
     };
 
+    let app_for_cleanup = app.clone();
     let options = eframe::NativeOptions {
         event_loop_builder: Some(Box::new(move |builder| {
             builder.with_android_app(app);
@@ -373,4 +461,9 @@ fn android_main(app: android_activity::AndroidApp) {
             ))
         }),
     );
+
+    // Ensure IME dialog, foreground service, and multicast lock are released cleanly on Activity destroy.
+    android_helpers::hide_ime(&app_for_cleanup);
+    android_helpers::stop_bg_service(&app_for_cleanup);
+    drop(_multicast_lock);
 }

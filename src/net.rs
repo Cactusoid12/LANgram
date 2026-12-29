@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DISCOVERY_PORT: u16 = 45821;
-const MAX_MSG_BYTES: u64 = 16 * 1024;
+const MAX_MSG_BYTES: u64 = 128 * 1024;
 const HEARTBEAT_SECS: u64 = 2;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -19,6 +19,8 @@ enum WireMsg {
         id: String,
         name: String,
         tcp_port: u16,
+        #[serde(default)]
+        avatar_hash: Option<String>,
     },
     Bye {
         id: String,
@@ -61,6 +63,14 @@ enum WireMsg {
         emoji: String,
         add: bool,
     },
+    AvatarRequest {
+        from_id: String,
+    },
+    AvatarData {
+        id: String,
+        hash: String,
+        data_b64: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -90,6 +100,7 @@ pub enum NetEvent {
         id: String,
         name: String,
         addr: SocketAddr,
+        avatar_hash: Option<String>,
     },
     PeerOffline {
         id: String,
@@ -137,6 +148,11 @@ pub enum NetEvent {
         emoji: String,
         add: bool,
     },
+    AvatarReceived {
+        peer_id: String,
+        hash: String,
+        png_bytes: Vec<u8>,
+    },
     Tick,
 }
 
@@ -147,6 +163,7 @@ pub struct NetHandle {
     pub tcp_port: u16,
     pub local_ip: Option<Ipv4Addr>,
     my_name: Arc<Mutex<String>>,
+    my_avatar: Arc<Mutex<Option<(String, Vec<u8>)>>>,
     stop: Arc<AtomicBool>,
     msg_seq: AtomicU64,
     tx: Sender<NetEvent>,
@@ -183,6 +200,7 @@ impl NetHandle {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let my_name = Arc::new(Mutex::new(initial_name));
+        let my_avatar: Arc<Mutex<Option<(String, Vec<u8>)>>> = Arc::new(Mutex::new(None));
         let my_id = if initial_id.trim().is_empty() {
             generate_peer_id()
         } else {
@@ -212,6 +230,7 @@ impl NetHandle {
             let ctx = ctx.clone();
             let my_id = my_id.clone();
             let my_name = Arc::clone(&my_name);
+            let my_avatar = Arc::clone(&my_avatar);
             let bg_notify = Arc::clone(&bg_notify);
             let last_ui_ms = Arc::clone(&last_ui_ms);
             let os_notify_enabled = Arc::clone(&os_notify_enabled);
@@ -231,6 +250,7 @@ impl NetHandle {
                     let ctx = ctx.clone();
                     let my_id = my_id.clone();
                     let my_name = Arc::clone(&my_name);
+                    let my_avatar = Arc::clone(&my_avatar);
                     let bg_notify = Arc::clone(&bg_notify);
                     let last_ui_ms = Arc::clone(&last_ui_ms);
                     let os_notify_enabled = Arc::clone(&os_notify_enabled);
@@ -241,6 +261,7 @@ impl NetHandle {
                             remote_addr,
                             &my_id,
                             &my_name,
+                            &my_avatar,
                             tcp_port,
                             &tx,
                             &ctx,
@@ -260,6 +281,7 @@ impl NetHandle {
             let ctx = ctx.clone();
             let my_id = my_id.clone();
             let my_name = Arc::clone(&my_name);
+            let my_avatar = Arc::clone(&my_avatar);
             let udp_recv = udp_socket.try_clone()?;
             thread::spawn(move || {
                 let mut buf = [0u8; 2048];
@@ -276,6 +298,7 @@ impl NetHandle {
                             id,
                             name,
                             tcp_port: peer_port,
+                            avatar_hash,
                         } => {
                             if id == my_id {
                                 continue;
@@ -285,6 +308,7 @@ impl NetHandle {
                                 id: id.clone(),
                                 name,
                                 addr: peer_addr,
+                                avatar_hash,
                             });
                             ctx.request_repaint();
 
@@ -296,10 +320,15 @@ impl NetHandle {
                                 last_reply.insert(id, Instant::now());
                                 let reply_name =
                                     my_name.lock().map(|n| n.clone()).unwrap_or_default();
+                                let reply_av_hash = my_avatar
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.as_ref().map(|(h, _)| h.clone()));
                                 let hello = WireMsg::Hello {
                                     id: my_id.clone(),
                                     name: reply_name,
                                     tcp_port,
+                                    avatar_hash: reply_av_hash,
                                 };
                                 if let Ok(data) = serde_json::to_vec(&hello) {
                                     let _ = udp_recv.send_to(&data, src_addr);
@@ -318,7 +347,9 @@ impl NetHandle {
                         | WireMsg::PeerList { .. }
                         | WireMsg::EditMsg { .. }
                         | WireMsg::DeleteMsg { .. }
-                        | WireMsg::ReactMsg { .. } => {}
+                        | WireMsg::ReactMsg { .. }
+                        | WireMsg::AvatarRequest { .. }
+                        | WireMsg::AvatarData { .. } => {}
                     }
                 }
             });
@@ -330,15 +361,21 @@ impl NetHandle {
             let ctx = ctx.clone();
             let my_id = my_id.clone();
             let my_name = Arc::clone(&my_name);
+            let my_avatar = Arc::clone(&my_avatar);
             let targets = broadcast_targets.clone();
             thread::spawn(move || {
                 let mut tick_count = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     let name = my_name.lock().map(|n| n.clone()).unwrap_or_default();
+                    let av_hash = my_avatar
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|(h, _)| h.clone()));
                     let hello = WireMsg::Hello {
                         id: my_id.clone(),
                         name,
                         tcp_port,
+                        avatar_hash: av_hash,
                     };
                     if let Ok(data) = serde_json::to_vec(&hello) {
                         for target in &targets {
@@ -365,6 +402,7 @@ impl NetHandle {
             tcp_port,
             local_ip,
             my_name,
+            my_avatar,
             stop,
             msg_seq: AtomicU64::new(1),
             tx,
@@ -423,10 +461,16 @@ impl NetHandle {
         if let Ok(mut guard) = self.my_name.lock() {
             *guard = new_name.clone();
         }
+        let av_hash = self
+            .my_avatar
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(h, _)| h.clone()));
         let hello = WireMsg::Hello {
             id: self.my_id.clone(),
             name: new_name,
             tcp_port: self.tcp_port,
+            avatar_hash: av_hash,
         };
         let targets = build_broadcast_targets(self.local_ip);
         thread::spawn(move || {
@@ -436,6 +480,84 @@ impl NetHandle {
                     for target in targets {
                         let _ = sock.send_to(&data, target);
                     }
+                }
+            }
+        });
+    }
+
+    pub fn set_avatar(&self, avatar: Option<(String, Vec<u8>)>, peer_targets: Vec<SocketAddr>) {
+        let av_hash = avatar.as_ref().map(|(h, _)| h.clone());
+        let data_b64 = avatar.as_ref().map(|(_, bytes)| b64_encode(bytes));
+        if let Ok(mut guard) = self.my_avatar.lock() {
+            *guard = avatar;
+        }
+        let name = self.my_name.lock().map(|n| n.clone()).unwrap_or_default();
+        let hello = WireMsg::Hello {
+            id: self.my_id.clone(),
+            name,
+            tcp_port: self.tcp_port,
+            avatar_hash: av_hash.clone(),
+        };
+        let bcast = build_broadcast_targets(self.local_ip);
+        let my_id = self.my_id.clone();
+        thread::spawn(move || {
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                let _ = sock.set_broadcast(true);
+                if let Ok(data) = serde_json::to_vec(&hello) {
+                    for target in bcast {
+                        let _ = sock.send_to(&data, target);
+                    }
+                }
+            }
+            if let (Some(hash), Some(b64)) = (av_hash, data_b64) {
+                let pkt = WireMsg::AvatarData {
+                    id: my_id,
+                    hash,
+                    data_b64: b64,
+                };
+                if let Ok(mut payload) = serde_json::to_string(&pkt) {
+                    payload.push('\n');
+                    for target in peer_targets {
+                        let _ = send_tcp_bytes(target, payload.as_bytes());
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn request_avatar(&self, target: SocketAddr) {
+        let my_id = self.my_id.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let Ok(mut stream) = TcpStream::connect_timeout(&target, Duration::from_secs(3)) else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+            let req = WireMsg::AvatarRequest { from_id: my_id };
+            let Ok(mut line) = serde_json::to_string(&req) else {
+                return;
+            };
+            line.push('\n');
+            if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+            let mut resp = String::new();
+            let mut reader = BufReader::new(stream.take(MAX_MSG_BYTES));
+            if reader.read_line(&mut resp).is_err() {
+                return;
+            }
+            if let Ok(WireMsg::AvatarData { id, hash, data_b64 }) =
+                serde_json::from_str::<WireMsg>(&resp)
+            {
+                if let Some(png_bytes) = b64_decode(&data_b64) {
+                    let _ = tx.send(NetEvent::AvatarReceived {
+                        peer_id: id,
+                        hash,
+                        png_bytes,
+                    });
+                    ctx.request_repaint();
                 }
             }
         });
@@ -586,6 +708,11 @@ impl NetHandle {
         };
         let my_id = self.my_id.clone();
         let my_name = self.my_name.lock().map(|n| n.clone()).unwrap_or_default();
+        let av_hash = self
+            .my_avatar
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(h, _)| h.clone()));
         let tcp_port = self.tcp_port;
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -600,6 +727,7 @@ impl NetHandle {
                     id: my_id.clone(),
                     name: my_name,
                     tcp_port,
+                    avatar_hash: av_hash,
                 };
                 let mut line = serde_json::to_string(&hello)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -614,6 +742,7 @@ impl NetHandle {
                     id,
                     name,
                     tcp_port: peer_port,
+                    avatar_hash,
                 }) = serde_json::from_str::<WireMsg>(&resp)
                 {
                     if id != my_id {
@@ -621,6 +750,7 @@ impl NetHandle {
                             id,
                             name,
                             addr: SocketAddr::new(addr.ip(), peer_port),
+                            avatar_hash,
                         });
                         let _ = tx.send(NetEvent::StatusNotice {
                             text: "Участник добавлен".to_owned(),
@@ -651,6 +781,11 @@ impl NetHandle {
         }
         let my_id = self.my_id.clone();
         let my_name = self.my_name.lock().map(|n| n.clone()).unwrap_or_default();
+        let av_hash = self
+            .my_avatar
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(h, _)| h.clone()));
         let tcp_port = self.tcp_port;
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -666,6 +801,7 @@ impl NetHandle {
                 id: my_id.clone(),
                 name: my_name,
                 tcp_port,
+                avatar_hash: av_hash,
             };
             let Ok(mut line) = serde_json::to_string(&hello) else {
                 return;
@@ -684,6 +820,7 @@ impl NetHandle {
                 id,
                 name,
                 tcp_port: peer_port,
+                avatar_hash,
             }) = serde_json::from_str::<WireMsg>(&resp)
             {
                 if id != my_id {
@@ -691,6 +828,7 @@ impl NetHandle {
                         id,
                         name,
                         addr: SocketAddr::new(addr.ip(), peer_port),
+                        avatar_hash,
                     });
                     ctx.request_repaint();
                 }
@@ -744,6 +882,7 @@ fn handle_tcp_connection(
     remote_addr: SocketAddr,
     my_id: &str,
     my_name: &Arc<Mutex<String>>,
+    my_avatar: &Arc<Mutex<Option<(String, Vec<u8>)>>>,
     tcp_port: u16,
     tx: &Sender<NetEvent>,
     ctx: &eframe::egui::Context,
@@ -772,20 +911,27 @@ fn handle_tcp_connection(
             id,
             name,
             tcp_port: peer_port,
+            avatar_hash,
         } => {
             if id != my_id {
                 let _ = tx.send(NetEvent::PeerSeen {
                     id,
                     name,
                     addr: SocketAddr::new(remote_addr.ip(), peer_port),
+                    avatar_hash,
                 });
                 ctx.request_repaint();
 
                 let our_name = my_name.lock().map(|n| n.clone()).unwrap_or_default();
+                let our_av_hash = my_avatar
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|(h, _)| h.clone()));
                 let reply = WireMsg::Hello {
                     id: my_id.to_owned(),
                     name: our_name,
                     tcp_port,
+                    avatar_hash: our_av_hash,
                 };
                 if let Ok(mut data) = serde_json::to_string(&reply) {
                     data.push('\n');
@@ -859,6 +1005,7 @@ fn handle_tcp_connection(
                     id: from_id,
                     name: String::new(),
                     addr: SocketAddr::new(remote_addr.ip(), peer_port),
+                    avatar_hash: None,
                 });
                 ctx.request_repaint();
             }
@@ -915,6 +1062,35 @@ fn handle_tcp_connection(
                     add,
                 });
                 ctx.request_repaint();
+            }
+        }
+        WireMsg::AvatarRequest { from_id } => {
+            if from_id != my_id {
+                let av = my_avatar.lock().ok().and_then(|g| g.clone());
+                if let Some((hash, bytes)) = av {
+                    let reply = WireMsg::AvatarData {
+                        id: my_id.to_owned(),
+                        hash,
+                        data_b64: b64_encode(&bytes),
+                    };
+                    if let Ok(mut data) = serde_json::to_string(&reply) {
+                        data.push('\n');
+                        let _ = reply_stream.write_all(data.as_bytes());
+                        let _ = reply_stream.flush();
+                    }
+                }
+            }
+        }
+        WireMsg::AvatarData { id, hash, data_b64 } => {
+            if id != my_id {
+                if let Some(png_bytes) = b64_decode(&data_b64) {
+                    let _ = tx.send(NetEvent::AvatarReceived {
+                        peer_id: id,
+                        hash,
+                        png_bytes,
+                    });
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -977,4 +1153,66 @@ pub fn send_sync_batch(addr: SocketAddr, messages: Vec<SyncItem>) {
         payload.push('\n');
         let _ = send_tcp_bytes(addr, payload.as_bytes());
     });
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let v0 = val(chunk[0])?;
+        let v1 = val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let v2 = if pad2 { 0 } else { val(chunk[2])? };
+        let v3 = if pad3 { 0 } else { val(chunk[3])? };
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if !pad2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !pad3 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }

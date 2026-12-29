@@ -1,3 +1,4 @@
+use crate::emoji::EmojiAtlas;
 use crate::net::{self, NetEvent, NetHandle};
 use chrono::Local;
 use eframe::egui;
@@ -5,14 +6,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const GENERAL_CHAT_ID: &str = "__general__";
 const MAX_MESSAGES_PER_CHAT: usize = 500;
 const PEER_TIMEOUT: Duration = Duration::from_secs(9);
 const TOAST_DURATION: Duration = Duration::from_millis(4500);
-const REACTION_EMOJIS: &[&str] = &["👍", "❤", "😂", "😮", "😢", "🔥"];
+const REACTION_EMOJIS: &[&str] = &["👍", "❤️", "😂", "😮", "😢", "🔥"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseTheme {
@@ -95,6 +96,7 @@ impl AccentColor {
 struct AppSettings {
     device_id: String,
     device_name: String,
+    avatar_hash: Option<String>,
     theme: BaseTheme,
     accent: AccentColor,
     notifications_enabled: bool,
@@ -107,6 +109,7 @@ impl Default for AppSettings {
         Self {
             device_id: net::generate_peer_id(),
             device_name: default_device_name(),
+            avatar_hash: None,
             theme: BaseTheme::Dark,
             accent: AccentColor::Blue,
             notifications_enabled: true,
@@ -159,6 +162,8 @@ struct SavedPeer {
     id: String,
     name: String,
     addr: String,
+    #[serde(default)]
+    avatar_hash: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -323,8 +328,10 @@ struct Peer {
     addr: SocketAddr,
     last_seen: Instant,
     online: bool,
+    avatar_hash: Option<String>,
 }
 
+#[derive(Clone)]
 struct ChatMessage {
     msg_id: u64,
     sender_id: String,
@@ -380,6 +387,11 @@ pub trait NativeImeBridge {
     );
     fn hide(&self);
     fn poll(&self) -> Option<NativeImePoll>;
+    fn move_to_background(&self) {}
+    fn pick_avatar(&self) {}
+    fn poll_picked_avatar(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 fn color_to_argb(c: egui::Color32) -> u32 {
@@ -416,6 +428,10 @@ struct UiActions {
     kb_backspace: bool,
     kb_toggle_shift: bool,
     kb_set_page: Option<KbPage>,
+    pick_avatar: bool,
+    clear_avatar: bool,
+    toggle_emoji_picker: bool,
+    insert_emoji: Option<String>,
 }
 
 pub struct LanGramApp {
@@ -423,6 +439,7 @@ pub struct LanGramApp {
     rx: Receiver<NetEvent>,
     settings: AppSettings,
     settings_path: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     history_path: Option<PathBuf>,
     history_dirty: bool,
     name_draft: String,
@@ -449,11 +466,16 @@ pub struct LanGramApp {
     last_probe: HashMap<SocketAddr, Instant>,
     last_gossip: Option<Instant>,
     show_soft_kb: bool,
+    show_emoji_picker: bool,
     kb_target: KbTarget,
     kb_page: KbPage,
     kb_shift: bool,
     swipe_origin: Option<egui::Pos2>,
     swipe_triggered: bool,
+    emoji_atlas: EmojiAtlas,
+    avatar_textures: HashMap<String, egui::TextureHandle>,
+    avatar_req_at: HashMap<String, (String, Instant)>,
+    desktop_avatar_rx: Option<Receiver<PathBuf>>,
 }
 
 impl LanGramApp {
@@ -504,6 +526,7 @@ impl LanGramApp {
                         addr,
                         last_seen: offline_time,
                         online: false,
+                        avatar_hash: sp.avatar_hash,
                     },
                 );
             }
@@ -535,12 +558,44 @@ impl LanGramApp {
             messages.insert(chat_id, dq);
         }
 
+        let mut avatar_textures: HashMap<String, egui::TextureHandle> = HashMap::new();
+        let mut settings = settings;
+        if let Some(dir) = &data_dir {
+            let my_av_path = dir.join("my_avatar.png");
+            if let Ok(bytes) = std::fs::read(&my_av_path) {
+                let hash = compute_avatar_hash(&bytes);
+                if let Some(tex) = load_circular_avatar_texture(
+                    &cc.egui_ctx,
+                    &format!("avatar_{}", net.my_id),
+                    &bytes,
+                ) {
+                    avatar_textures.insert(net.my_id.clone(), tex);
+                    settings.avatar_hash = Some(hash.clone());
+                    net.set_avatar(Some((hash, bytes)), Vec::new());
+                }
+            }
+            let av_dir = dir.join("avatars");
+            for peer_id in peers.keys() {
+                let p = av_dir.join(format!("{}.png", sanitize_avatar_id(peer_id)));
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if let Some(tex) = load_circular_avatar_texture(
+                        &cc.egui_ctx,
+                        &format!("avatar_{}", peer_id),
+                        &bytes,
+                    ) {
+                        avatar_textures.insert(peer_id.clone(), tex);
+                    }
+                }
+            }
+        }
+
         let app = Self {
             net,
             rx,
             name_draft: settings.device_name.clone(),
             settings,
             settings_path,
+            data_dir,
             history_path,
             history_dirty: false,
             show_settings: false,
@@ -566,11 +621,16 @@ impl LanGramApp {
             last_probe: HashMap::new(),
             last_gossip: None,
             show_soft_kb: false,
+            show_emoji_picker: false,
             kb_target: KbTarget::Chat,
             kb_page: KbPage::Ru,
             kb_shift: false,
             swipe_origin: None,
             swipe_triggered: false,
+            emoji_atlas: EmojiAtlas::new(),
+            avatar_textures,
+            avatar_req_at: HashMap::new(),
+            desktop_avatar_rx: None,
         };
         app.apply_visuals(&cc.egui_ctx);
         app
@@ -584,6 +644,7 @@ impl LanGramApp {
                 id: p.id.clone(),
                 name: p.name.clone(),
                 addr: p.addr.to_string(),
+                avatar_hash: p.avatar_hash.clone(),
             })
             .collect();
         let messages: HashMap<String, Vec<SavedMessage>> = self
@@ -846,7 +907,12 @@ impl LanGramApp {
 
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                NetEvent::PeerSeen { id, name, addr } => {
+                NetEvent::PeerSeen {
+                    id,
+                    name,
+                    addr,
+                    avatar_hash,
+                } => {
                     let existed = self.peers.contains_key(&id);
                     let was_online = self.peers.get(&id).map(|p| p.online).unwrap_or(false);
                     let entry = self.peers.entry(id.clone()).or_insert(Peer {
@@ -859,6 +925,7 @@ impl LanGramApp {
                         addr,
                         last_seen: Instant::now(),
                         online: true,
+                        avatar_hash: None,
                     });
                     if !name.is_empty() && (!existed || entry.name != name) {
                         entry.name = name;
@@ -873,6 +940,36 @@ impl LanGramApp {
                     entry.last_seen = Instant::now();
                     entry.online = true;
                     let peer_addr = entry.addr;
+                    let current_hash = entry.avatar_hash.clone();
+                    let has_tex = self.avatar_textures.contains_key(&id);
+                    if let Some(ref h) = avatar_hash {
+                        if current_hash.as_deref() != Some(h.as_str()) || !has_tex {
+                            let should_req = self
+                                .avatar_req_at
+                                .get(&id)
+                                .map(|(rh, t)| {
+                                    rh != h || t.elapsed() >= Duration::from_secs(10)
+                                })
+                                .unwrap_or(true);
+                            if should_req {
+                                self.avatar_req_at
+                                    .insert(id.clone(), (h.clone(), Instant::now()));
+                                self.net.request_avatar(peer_addr);
+                            }
+                        }
+                    } else if current_hash.is_some() {
+                        if let Some(p) = self.peers.get_mut(&id) {
+                            p.avatar_hash = None;
+                        }
+                        self.avatar_textures.remove(&id);
+                        if let Some(dir) = &self.data_dir {
+                            let _ = std::fs::remove_file(
+                                dir.join("avatars")
+                                    .join(format!("{}.png", sanitize_avatar_id(&id))),
+                            );
+                        }
+                        self.history_dirty = true;
+                    }
                     if !existed {
                         if let Some(q) = self.messages.get(GENERAL_CHAT_ID) {
                             let batch: Vec<net::SyncItem> = q
@@ -926,6 +1023,7 @@ impl LanGramApp {
                         addr: SocketAddr::new(from_ip, effective_port),
                         last_seen: Instant::now(),
                         online: true,
+                        avatar_hash: None,
                     });
                     if !existed || entry.name != from_name {
                         entry.name = from_name.clone();
@@ -1110,6 +1208,31 @@ impl LanGramApp {
                         }
                     }
                 }
+                NetEvent::AvatarReceived {
+                    peer_id,
+                    hash,
+                    png_bytes,
+                } => {
+                    if let Some(tex) = load_circular_avatar_texture(
+                        ctx,
+                        &format!("avatar_{}", peer_id),
+                        &png_bytes,
+                    ) {
+                        self.avatar_textures.insert(peer_id.clone(), tex);
+                        if let Some(dir) = &self.data_dir {
+                            let av_dir = dir.join("avatars");
+                            let _ = std::fs::create_dir_all(&av_dir);
+                            let _ = std::fs::write(
+                                av_dir.join(format!("{}.png", sanitize_avatar_id(&peer_id))),
+                                &png_bytes,
+                            );
+                        }
+                        if let Some(peer) = self.peers.get_mut(&peer_id) {
+                            peer.avatar_hash = Some(hash);
+                        }
+                        self.history_dirty = true;
+                    }
+                }
                 NetEvent::Tick => {
                     let now = Instant::now();
                     let mut to_probe = Vec::new();
@@ -1236,14 +1359,35 @@ impl LanGramApp {
     }
 
     fn handle_back_gesture(&mut self, ctx: &egui::Context, is_mobile: bool, pal: Palette, actions: &mut UiActions) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.msg_action_target.is_some() {
+                self.msg_action_target = None;
+                return;
+            }
+            if self.editing_msg.is_some() {
+                self.editing_msg = None;
+                self.edit_draft.clear();
+                self.show_soft_kb = false;
+                self.hide_native_ime();
+                return;
+            }
+            if self.show_settings || (is_mobile && self.mobile_in_chat) {
+                actions.go_back = true;
+                return;
+            }
+            if is_mobile {
+                self.show_soft_kb = false;
+                self.hide_native_ime();
+                if let Some(ime) = &self.native_ime {
+                    ime.move_to_background();
+                }
+                return;
+            }
+        }
+
         if !is_mobile || (!self.show_settings && !self.mobile_in_chat) {
             self.swipe_origin = None;
             self.swipe_triggered = false;
-            return;
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            actions.go_back = true;
             return;
         }
 
@@ -1462,6 +1606,7 @@ impl LanGramApp {
                     online_count > 0,
                     gen_selected,
                     gen_unread,
+                    None,
                 ) {
                     actions.select_chat = Some(GENERAL_CHAT_ID.to_owned());
                 }
@@ -1500,6 +1645,7 @@ impl LanGramApp {
                         let initial = first_initial(peer_name);
                         let selected =
                             !is_mobile && !self.show_settings && self.selected_chat == *peer_id;
+                        let peer_tex = self.avatar_textures.get(peer_id).map(|t| t.id());
                         if draw_chat_row(
                             ui,
                             pal,
@@ -1512,6 +1658,7 @@ impl LanGramApp {
                             *online,
                             selected,
                             unread,
+                            peer_tex,
                         ) {
                             actions.select_chat = Some(peer_id.clone());
                         }
@@ -1593,6 +1740,11 @@ impl LanGramApp {
                         ui.add_space(4.0);
                     }
 
+                    let header_tex = if is_group {
+                        None
+                    } else {
+                        self.avatar_textures.get(&self.selected_chat).map(|t| t.id())
+                    };
                     let (av_rect, _) =
                         ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
                     paint_avatar(
@@ -1603,6 +1755,7 @@ impl LanGramApp {
                         &header_initial,
                         is_online,
                         pal,
+                        header_tex,
                     );
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
@@ -1734,6 +1887,50 @@ impl LanGramApp {
                     }
 
                     ui.add_space(4.0);
+                    let emoji_btn_d = if is_mobile { 36.0 } else { 32.0 };
+                    let (em_rect, em_resp) = ui.allocate_exact_size(
+                        egui::vec2(emoji_btn_d, emoji_btn_d),
+                        egui::Sense::click(),
+                    );
+                    let em_bg = if self.show_emoji_picker {
+                        pal.accent
+                    } else {
+                        pal.bg_input
+                    };
+                    ui.painter()
+                        .rect_filled(em_rect, egui::Rounding::same(10.0), em_bg);
+                    if let Some(tid) = self.emoji_atlas.texture_for(ui.ctx(), "😊") {
+                        let icon_r = egui::Rect::from_center_size(
+                            em_rect.center(),
+                            egui::vec2(20.0, 20.0),
+                        );
+                        ui.painter().image(
+                            tid,
+                            icon_r,
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            ),
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().text(
+                            em_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            ":)",
+                            egui::FontId::proportional(14.0),
+                            pal.text_muted,
+                        );
+                    }
+                    if em_resp
+                        .on_hover_text("Эмодзи")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        actions.toggle_emoji_picker = true;
+                    }
+
+                    ui.add_space(4.0);
                     let pill_w = (ui.available_width() - btn_d - 10.0).max(80.0);
                     let is_editing_here = self
                         .editing_msg
@@ -1778,7 +1975,56 @@ impl LanGramApp {
                                 resp.request_focus();
                                 self.focus_input = false;
                             }
-                            if kb_open_chat {
+                            if self.show_emoji_picker {
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .id_source("emoji_picker_scroll")
+                        .max_height(if is_mobile { 150.0 } else { 130.0 })
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                let cell = if is_mobile { 38.0 } else { 34.0 };
+                                for entry in crate::emoji::EMOJIS {
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        egui::vec2(cell, cell),
+                                        egui::Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            r,
+                                            egui::Rounding::same(8.0),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    if let Some(tid) =
+                                        self.emoji_atlas.texture_for_entry(ui.ctx(), entry)
+                                    {
+                                        let ir = egui::Rect::from_center_size(
+                                            r.center(),
+                                            egui::vec2(24.0, 24.0),
+                                        );
+                                        ui.painter().image(
+                                            tid,
+                                            ir,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                    if resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.insert_emoji = Some(entry.symbol.to_owned());
+                                    }
+                                }
+                            });
+                        });
+                }
+
+                if kb_open_chat {
                                 let t = ui.input(|i| i.time);
                                 if (t * 2.0) as u64 % 2 == 0 {
                                     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -1840,6 +2086,55 @@ impl LanGramApp {
                     }
                 });
 
+                if self.show_emoji_picker {
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .id_source("emoji_picker_scroll")
+                        .max_height(if is_mobile { 150.0 } else { 130.0 })
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                let cell = if is_mobile { 38.0 } else { 34.0 };
+                                for entry in crate::emoji::EMOJIS {
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        egui::vec2(cell, cell),
+                                        egui::Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            r,
+                                            egui::Rounding::same(8.0),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    if let Some(tid) =
+                                        self.emoji_atlas.texture_for_entry(ui.ctx(), entry)
+                                    {
+                                        let ir = egui::Rect::from_center_size(
+                                            r.center(),
+                                            egui::vec2(24.0, 24.0),
+                                        );
+                                        ui.painter().image(
+                                            tid,
+                                            ir,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                    if resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.insert_emoji = Some(entry.symbol.to_owned());
+                                    }
+                                }
+                            });
+                        });
+                }
+
                 if kb_open_chat {
                     ui.add_space(8.0);
                     draw_onscreen_keyboard(
@@ -1854,7 +2149,7 @@ impl LanGramApp {
                 }
             });
 
-        let msgs = self.messages.get(&self.selected_chat);
+        let msgs = self.messages.get(&self.selected_chat).cloned();
         let my_id = self.net.my_id.clone();
         let selected_chat_id = self.selected_chat.clone();
         egui::ScrollArea::vertical()
@@ -1863,9 +2158,13 @@ impl LanGramApp {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 ui.add_space(10.0);
-                match msgs {
+                match msgs.as_ref() {
                     Some(list) if !list.is_empty() => {
                         for (idx, msg) in list.iter().enumerate() {
+                            let sender_tex = self
+                                .avatar_textures
+                                .get(&msg.sender_id)
+                                .map(|t| t.id());
                             let ev = draw_message_bubble(
                                 ui,
                                 pal,
@@ -1874,6 +2173,8 @@ impl LanGramApp {
                                 &my_id,
                                 is_group,
                                 idx,
+                                &mut self.emoji_atlas,
+                                sender_tex,
                             );
                             if let Some(ev) = ev {
                                 match ev {
@@ -2003,6 +2304,72 @@ impl LanGramApp {
                 egui::Frame::none()
                     .inner_margin(egui::Margin::symmetric(14.0, 14.0))
                     .show(ui, |ui| {
+                        settings_card(ui, pal, "Аватарка профиля", |ui| {
+                            let my_tex = self.avatar_textures.get(&self.net.my_id).map(|t| t.id());
+                            let my_initial = first_initial(&self.settings.device_name);
+                            let my_col = avatar_color(&self.net.my_id);
+                            ui.horizontal(|ui| {
+                                let (av_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(56.0, 56.0),
+                                    egui::Sense::hover(),
+                                );
+                                paint_avatar(
+                                    ui.painter(),
+                                    av_rect.center(),
+                                    28.0,
+                                    my_col,
+                                    &my_initial,
+                                    true,
+                                    pal,
+                                    my_tex,
+                                );
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Отображается у вас и у собеседников в Wi-Fi")
+                                            .size(12.0)
+                                            .color(pal.text_muted),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Выбрать фото")
+                                                        .size(12.5)
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(pal.accent)
+                                                .rounding(egui::Rounding::same(8.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            actions.pick_avatar = true;
+                                        }
+                                        if my_tex.is_some()
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Сбросить")
+                                                            .size(12.5)
+                                                            .color(pal.danger),
+                                                    )
+                                                    .fill(pal.bg_input)
+                                                    .rounding(egui::Rounding::same(8.0)),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                        {
+                                            actions.clear_avatar = true;
+                                        }
+                                    });
+                                });
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
                         settings_card(ui, pal, "Имя устройства", |ui| {
                             ui.label(
                                 egui::RichText::new("Это имя увидят другие участники в Wi-Fi")
@@ -2222,6 +2589,8 @@ impl LanGramApp {
                                         &self.net.my_id,
                                         false,
                                         9001,
+                                        &mut self.emoji_atlas,
+                                        None,
                                     );
                                     ui.add_space(4.0);
                                     let _ = draw_message_bubble(
@@ -2232,6 +2601,8 @@ impl LanGramApp {
                                         &self.net.my_id,
                                         false,
                                         9002,
+                                        &mut self.emoji_atlas,
+                                        None,
                                     );
                                 });
                         });
@@ -2374,21 +2745,26 @@ impl LanGramApp {
     }
 
     fn render_msg_action_sheet(
-        &self,
+        &mut self,
         ctx: &egui::Context,
         pal: Palette,
         is_mobile: bool,
         actions: &mut UiActions,
     ) {
-        let Some((chat_id, msg_id, text, outgoing)) = &self.msg_action_target else {
+        let Some((chat_id, msg_id, text, outgoing)) = self.msg_action_target.clone() else {
             return;
         };
-        let my_id = &self.net.my_id;
+        let msg_id = &msg_id;
+        let text = &text;
+        let outgoing = &outgoing;
+        let my_id = self.net.my_id.clone();
         let current_reactions = self
             .messages
-            .get(chat_id)
+            .get(&chat_id)
             .and_then(|q| q.iter().find(|m| m.msg_id == *msg_id))
-            .map(|m| &m.reactions);
+            .map(|m| m.reactions.clone());
+        let current_reactions = current_reactions.as_ref();
+        let my_id = &my_id;
 
         let max_w = (ctx.screen_rect().width() - 28.0).clamp(240.0, 360.0);
         let y_offset = if is_mobile { -68.0 } else { -24.0 };
@@ -2412,13 +2788,39 @@ impl LanGramApp {
                                         .map(|u| u.contains(my_id))
                                         .unwrap_or(false);
                                     let bg = if active { pal.accent } else { pal.bg_input };
-                                    if ui
-                                        .add_sized(
-                                            [38.0, 36.0],
-                                            egui::Button::new(egui::RichText::new(emoji).size(18.0))
-                                                .fill(bg)
-                                                .rounding(egui::Rounding::same(10.0)),
-                                        )
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        egui::vec2(38.0, 36.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        r,
+                                        egui::Rounding::same(10.0),
+                                        bg,
+                                    );
+                                    if let Some(tid) = self.emoji_atlas.texture_for(ctx, emoji) {
+                                        let ir = egui::Rect::from_center_size(
+                                            r.center(),
+                                            egui::vec2(22.0, 22.0),
+                                        );
+                                        ui.painter().image(
+                                            tid,
+                                            ir,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    } else {
+                                        ui.painter().text(
+                                            r.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            emoji,
+                                            egui::FontId::proportional(18.0),
+                                            pal.text,
+                                        );
+                                    }
+                                    if resp
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
                                     {
@@ -2566,6 +2968,106 @@ impl LanGramApp {
                     });
             });
     }
+    fn start_avatar_picker(&mut self, ctx: &egui::Context) {
+        if let Some(ime) = &self.native_ime {
+            ime.pick_avatar();
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let (tx, rx) = mpsc::channel();
+            self.desktop_avatar_rx = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let output = std::process::Command::new("zenity")
+                    .args([
+                        "--file-selection",
+                        "--title=Выбрать аватарку LANgram",
+                        "--file-filter=Изображения (PNG, JPG) | *.png *.jpg *.jpeg *.PNG *.JPG *.JPEG",
+                    ])
+                    .output();
+                if let Ok(out) = output {
+                    if out.status.success() {
+                        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                        if !path_str.is_empty() {
+                            let _ = tx.send(PathBuf::from(path_str));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn poll_avatar_pick(&mut self, ctx: &egui::Context) {
+        let mut picked: Option<PathBuf> = None;
+        if let Some(ime) = &self.native_ime {
+            picked = ime.poll_picked_avatar();
+        }
+        if picked.is_none() {
+            if let Some(rx) = &self.desktop_avatar_rx {
+                if let Ok(p) = rx.try_recv() {
+                    picked = Some(p);
+                    self.desktop_avatar_rx = None;
+                }
+            }
+        }
+        if let Some(path) = picked {
+            self.apply_my_avatar_from_file(ctx, path);
+        }
+    }
+
+    fn apply_my_avatar_from_file(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let Ok(raw) = std::fs::read(&path) else {
+            self.status_notice = Some((
+                "Не удалось прочитать файл изображения".to_owned(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        };
+        let Some((hash, png_bytes)) = process_avatar_bytes(&raw) else {
+            self.status_notice = Some((
+                "Неподдерживаемый формат изображения (нужен PNG или JPG)".to_owned(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        };
+        if let Some(dir) = &self.data_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("my_avatar.png"), &png_bytes);
+        }
+        if let Some(tex) = load_circular_avatar_texture(
+            ctx,
+            &format!("avatar_{}", self.net.my_id),
+            &png_bytes,
+        ) {
+            self.avatar_textures.insert(self.net.my_id.clone(), tex);
+        }
+        self.settings.avatar_hash = Some(hash.clone());
+        self.settings.save(&self.settings_path);
+        let online_targets: Vec<SocketAddr> = self
+            .peers
+            .values()
+            .filter(|p| p.online)
+            .map(|p| p.addr)
+            .collect();
+        self.net
+            .set_avatar(Some((hash, png_bytes)), online_targets);
+        self.status_notice = Some(("Аватарка обновлена".to_owned(), false, Instant::now()));
+    }
+
+    fn clear_my_avatar(&mut self) {
+        if let Some(dir) = &self.data_dir {
+            let _ = std::fs::remove_file(dir.join("my_avatar.png"));
+        }
+        self.avatar_textures.remove(&self.net.my_id);
+        self.settings.avatar_hash = None;
+        self.settings.save(&self.settings_path);
+        self.net.set_avatar(None, Vec::new());
+        self.status_notice = Some(("Аватарка сброшена".to_owned(), false, Instant::now()));
+    }
 }
 
 impl eframe::App for LanGramApp {
@@ -2580,6 +3082,7 @@ impl eframe::App for LanGramApp {
         self.net.mark_ui_alive();
 
         self.poll_network(ctx);
+        self.poll_avatar_pick(ctx);
 
         let total_unread: usize = self.unread.values().sum();
         if total_unread != self.last_title_unread {
@@ -2815,6 +3318,26 @@ impl eframe::App for LanGramApp {
                 self.show_soft_kb = false;
             }
             self.hide_native_ime();
+        }
+        if actions.pick_avatar {
+            self.start_avatar_picker(ctx);
+        }
+        if actions.clear_avatar {
+            self.clear_my_avatar();
+        }
+        if actions.toggle_emoji_picker {
+            self.show_emoji_picker = !self.show_emoji_picker;
+            if self.show_emoji_picker {
+                self.show_soft_kb = false;
+                self.hide_native_ime();
+            }
+        }
+        if let Some(em) = actions.insert_emoji {
+            if self.editing_msg.is_some() {
+                self.edit_draft.push_str(&em);
+            } else {
+                self.draft.push_str(&em);
+            }
         }
         if let Some(theme) = actions.set_theme {
             self.settings.theme = theme;
@@ -3163,6 +3686,7 @@ fn draw_chat_row(
     online: bool,
     selected: bool,
     unread: usize,
+    avatar_tex: Option<egui::TextureId>,
 ) -> bool {
     let row_h = if is_mobile { 68.0 } else { 60.0 };
     let av_r = if is_mobile { 23.0 } else { 21.0 };
@@ -3178,7 +3702,16 @@ fn draw_chat_row(
     ui.painter().rect_filled(rect, egui::Rounding::ZERO, bg);
 
     let av_center = egui::pos2(rect.left() + av_r + 11.0, rect.center().y);
-    paint_avatar(ui.painter(), av_center, av_r, avatar_col, initial, online, pal);
+    paint_avatar(
+        ui.painter(),
+        av_center,
+        av_r,
+        avatar_col,
+        initial,
+        online,
+        pal,
+        avatar_tex,
+    );
 
     let text_left = rect.left() + av_r * 2.0 + 21.0;
     let right_pad = rect.right() - 12.0;
@@ -3266,11 +3799,17 @@ fn draw_message_bubble(
     my_id: &str,
     is_group: bool,
     idx: usize,
+    emoji_atlas: &mut EmojiAtlas,
+    sender_avatar: Option<egui::TextureId>,
 ) -> Option<BubbleEvent> {
+    let show_sender_av = is_group && !msg.outgoing;
+    let av_r = 13.0_f32;
+    let av_gutter = if show_sender_av { av_r * 2.0 + 8.0 } else { 0.0 };
     let ratio = if is_mobile { 0.80 } else { 0.72 };
-    let max_text_w = (ui.available_width() * ratio).max(120.0) - 24.0;
+    let max_text_w = (ui.available_width() * ratio - av_gutter).max(120.0) - 24.0;
     let pad_x = 12.0;
     let pad_y = 7.0;
+    let font_size = if is_mobile { 15.0 } else { 14.0 };
 
     let sender_galley = if is_group && !msg.outgoing {
         Some(ui.painter().layout(
@@ -3283,12 +3822,22 @@ fn draw_message_bubble(
         None
     };
 
-    let msg_galley = ui.painter().layout(
-        msg.text.clone(),
-        egui::FontId::proportional(if is_mobile { 15.0 } else { 14.0 }),
-        pal.text,
-        max_text_w,
-    );
+    let has_emoji = crate::emoji::contains_known_emoji(&msg.text);
+    let msg_galley = if !has_emoji {
+        Some(ui.painter().layout(
+            msg.text.clone(),
+            egui::FontId::proportional(font_size),
+            pal.text,
+            max_text_w,
+        ))
+    } else {
+        None
+    };
+    let emoji_layout = if has_emoji {
+        Some(emoji_atlas.layout_message(ui, &msg.text, font_size, pal.text, max_text_w))
+    } else {
+        None
+    };
 
     let meta_str = if msg.failed {
         format!("{}  не доставлено", msg.time)
@@ -3316,10 +3865,17 @@ fn draw_message_bubble(
         .as_ref()
         .map(|g| g.size().y + 2.0)
         .unwrap_or(0.0);
-    let content_w = msg_galley.size().x.max(sender_w).max(time_galley.size().x);
+    let (msg_w, msg_h) = if let Some(ref g) = msg_galley {
+        (g.size().x, g.size().y)
+    } else if let Some(ref el) = emoji_layout {
+        (el.size.x, el.size.y)
+    } else {
+        (0.0, 0.0)
+    };
+    let content_w = msg_w.max(sender_w).max(time_galley.size().x);
 
     let bubble_w = content_w + pad_x * 2.0;
-    let bubble_h = pad_y + sender_h + msg_galley.size().y + 3.0 + time_galley.size().y + pad_y;
+    let bubble_h = pad_y + sender_h + msg_h + 3.0 + time_galley.size().y + pad_y;
 
     let (row_rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), bubble_h + 2.0),
@@ -3329,7 +3885,7 @@ fn draw_message_bubble(
     let left = if msg.outgoing {
         row_rect.right() - bubble_w - 14.0
     } else {
-        row_rect.left() + 14.0
+        row_rect.left() + 14.0 + av_gutter
     };
     let anim_dur = 0.25_f32;
     let age = msg.created_at.elapsed().as_secs_f32();
@@ -3351,6 +3907,24 @@ fn draw_message_bubble(
         egui::pos2(left + offset_x, row_rect.top() + 1.0 + offset_y),
         egui::vec2(bubble_w, bubble_h),
     );
+
+    if show_sender_av {
+        let av_center = egui::pos2(
+            row_rect.left() + 14.0 + av_r,
+            bubble_rect.bottom() - av_r - 2.0,
+        );
+        let init = first_initial(&msg.sender_name);
+        paint_avatar(
+            ui.painter(),
+            av_center,
+            av_r,
+            avatar_color(&msg.sender_id),
+            &init,
+            false,
+            pal,
+            sender_avatar,
+        );
+    }
 
     let rounding = if msg.outgoing {
         egui::Rounding {
@@ -3382,12 +3956,21 @@ fn draw_message_bubble(
             .galley(egui::pos2(bubble_rect.left() + pad_x, y), sg, sg_col);
         y += sender_h;
     }
-    let msg_h = msg_galley.size().y;
-    ui.painter().galley(
-        egui::pos2(bubble_rect.left() + pad_x, y),
-        msg_galley,
-        pal.text.gamma_multiply(ease),
-    );
+    if let Some(g) = msg_galley {
+        ui.painter().galley(
+            egui::pos2(bubble_rect.left() + pad_x, y),
+            g,
+            pal.text.gamma_multiply(ease),
+        );
+    } else if let Some(ref el) = emoji_layout {
+        EmojiAtlas::paint_laid_out(
+            ui.painter(),
+            el,
+            egui::pos2(bubble_rect.left() + pad_x, y),
+            pal.text.gamma_multiply(ease),
+            egui::Color32::WHITE.gamma_multiply(ease),
+        );
+    }
     y += msg_h + 3.0;
 
     let time_x = bubble_rect.right() - pad_x - time_galley.size().x;
@@ -3406,7 +3989,28 @@ fn draw_message_bubble(
     resp.context_menu(|ui| {
         ui.horizontal(|ui| {
             for &emoji in REACTION_EMOJIS {
-                if ui.button(emoji).clicked() {
+                let (r, eresp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                if eresp.hovered() {
+                    ui.painter().rect_filled(r, egui::Rounding::same(6.0), pal.bg_hover);
+                }
+                if let Some(tid) = emoji_atlas.texture_for(ui.ctx(), emoji) {
+                    let ir = egui::Rect::from_center_size(r.center(), egui::vec2(20.0, 20.0));
+                    ui.painter().image(
+                        tid,
+                        ir,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        emoji,
+                        egui::FontId::proportional(15.0),
+                        pal.text,
+                    );
+                }
+                if eresp.clicked() {
                     event = Some(BubbleEvent::ToggleReaction(emoji.to_owned()));
                     ui.close_menu();
                 }
@@ -3443,7 +4047,7 @@ fn draw_message_bubble(
         };
         ui.horizontal(|ui| {
             ui.with_layout(layout, |ui| {
-                ui.add_space(14.0);
+                ui.add_space(14.0 + if msg.outgoing { 0.0 } else { av_gutter });
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
                 for emoji in keys {
                     if let Some(users) = msg.reactions.get(emoji) {
@@ -3451,30 +4055,62 @@ fn draw_message_bubble(
                             continue;
                         }
                         let mine = users.iter().any(|u| u == my_id);
-                        let label = if users.len() > 1 {
-                            format!("{} {}", emoji, users.len())
+                        let bg = if mine { pal.accent } else { pal.bg_panel };
+                        let fg = if mine { egui::Color32::WHITE } else { pal.text };
+                        let pill_w = if users.len() > 1 { 42.0 } else { 28.0 };
+                        let (pr, presp) = ui.allocate_exact_size(
+                            egui::vec2(pill_w, 22.0),
+                            egui::Sense::click(),
+                        );
+                        ui.painter().rect(
+                            pr,
+                            egui::Rounding::same(10.0),
+                            bg,
+                            egui::Stroke::new(1.0_f32, pal.divider),
+                        );
+                        if let Some(tid) = emoji_atlas.texture_for(ui.ctx(), emoji) {
+                            let cx = if users.len() > 1 {
+                                pr.left() + 13.0
+                            } else {
+                                pr.center().x
+                            };
+                            let ir = egui::Rect::from_center_size(
+                                egui::pos2(cx, pr.center().y),
+                                egui::vec2(15.0, 15.0),
+                            );
+                            ui.painter().image(
+                                tid,
+                                ir,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                            if users.len() > 1 {
+                                ui.painter().text(
+                                    egui::pos2(pr.right() - 10.0, pr.center().y),
+                                    egui::Align2::CENTER_CENTER,
+                                    users.len().to_string(),
+                                    egui::FontId::proportional(11.5),
+                                    fg,
+                                );
+                            }
                         } else {
-                            emoji.clone()
-                        };
-                        let bg = if mine {
-                            pal.accent
-                        } else {
-                            pal.bg_panel
-                        };
-                        let fg = if mine {
-                            egui::Color32::WHITE
-                        } else {
-                            pal.text
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(label).size(12.0).color(fg),
-                                )
-                                .fill(bg)
-                                .stroke(egui::Stroke::new(1.0_f32, pal.divider))
-                                .rounding(egui::Rounding::same(10.0)),
-                            )
+                            let label = if users.len() > 1 {
+                                format!("{} {}", emoji, users.len())
+                            } else {
+                                emoji.clone()
+                            };
+                            ui.painter().text(
+                                pr.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                egui::FontId::proportional(12.0),
+                                fg,
+                            );
+                        }
+                        if presp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -3497,20 +4133,92 @@ fn paint_avatar(
     initial: &str,
     online: bool,
     pal: Palette,
+    texture: Option<egui::TextureId>,
 ) {
-    painter.circle_filled(center, radius, color);
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        initial,
-        egui::FontId::proportional(radius * 0.9),
-        egui::Color32::WHITE,
-    );
+    if let Some(tex_id) = texture {
+        let rect = egui::Rect::from_center_size(center, egui::vec2(radius * 2.0, radius * 2.0));
+        painter.image(
+            tex_id,
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        painter.circle_filled(center, radius, color);
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            initial,
+            egui::FontId::proportional(radius * 0.9),
+            egui::Color32::WHITE,
+        );
+    }
     if online {
         let dot = egui::pos2(center.x + radius * 0.68, center.y + radius * 0.68);
         painter.circle_filled(dot, radius * 0.30, pal.bg_panel);
         painter.circle_filled(dot, radius * 0.21, pal.online);
     }
+}
+
+fn compute_avatar_hash(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn sanitize_avatar_id(id: &str) -> String {
+    id.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+fn process_avatar_bytes(raw: &[u8]) -> Option<(String, Vec<u8>)> {
+    let img = image::load_from_memory(raw).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let side = w.min(h);
+    let x = (w - side) / 2;
+    let y = (h - side) / 2;
+    let cropped = img.crop_imm(x, y, side, side);
+    let resized = cropped.resize_exact(128, 128, image::imageops::FilterType::Lanczos3);
+    let mut png_bytes = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut png_bytes);
+    resized
+        .write_to(&mut cursor, image::ImageOutputFormat::Png)
+        .ok()?;
+    let hash = compute_avatar_hash(&png_bytes);
+    Some((hash, png_bytes))
+}
+
+fn load_circular_avatar_texture(
+    ctx: &egui::Context,
+    name: &str,
+    png_bytes: &[u8],
+) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(png_bytes).ok()?;
+    let mut rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let r = cx.min(cy);
+    for (x, y, px) in rgba.enumerate_pixels_mut() {
+        let dx = x as f32 + 0.5 - cx;
+        let dy = y as f32 + 0.5 - cy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist >= r {
+            px[3] = 0;
+        } else if dist > r - 1.2 {
+            let k = ((r - dist) / 1.2).clamp(0.0, 1.0);
+            px[3] = ((px[3] as f32) * k) as u8;
+        }
+    }
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+    Some(ctx.load_texture(name, color_img, egui::TextureOptions::LINEAR))
 }
 
 fn paint_send_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {

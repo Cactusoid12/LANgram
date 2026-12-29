@@ -46,9 +46,12 @@ public class LangramNotify {
                 if (nm != null) {
                     NotificationChannel ch = new NotificationChannel(
                             CHANNEL_ID,
-                            "Сообщения LANgram",
+                            LangramIme.getStr(ctx, "msg_channel_name", "LANgram Messages"),
                             NotificationManager.IMPORTANCE_HIGH);
-                    ch.setDescription("Уведомления о новых сообщениях в локальной сети");
+                    ch.setDescription(LangramIme.getStr(
+                            ctx,
+                            "msg_channel_desc",
+                            "Notifications for new messages on your local network"));
                     ch.enableVibration(true);
                     nm.createNotificationChannel(ch);
                     channelCreated = true;

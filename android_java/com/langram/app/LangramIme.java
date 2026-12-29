@@ -32,12 +32,37 @@ public class LangramIme {
     private static volatile boolean submitted = false;
     private static volatile boolean closed = false;
     private static volatile boolean isOpen = false;
-    private static volatile int activeTarget = 0; // 0 = chat, 1 = name, 2 = addr
+    private static volatile int activeTarget = 0; // 0 = chat, 1 = name, 2 = addr, 3 = edit, 4 = msg_search, 5 = chat_search
     private static final Object LOCK = new Object();
 
     private static int dp(Context ctx, float dp) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, dp, ctx.getResources().getDisplayMetrics()));
+    }
+
+    public static String getStr(Context ctx, String name, String fallback) {
+        if (ctx == null) return fallback;
+        try {
+            int id = ctx.getResources().getIdentifier(name, "string", ctx.getPackageName());
+            if (id != 0) {
+                return ctx.getString(id);
+            }
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    public static String getSystemLocale(Activity activity) {
+        try {
+            if (activity != null && Build.VERSION.SDK_INT >= 24) {
+                android.os.LocaleList list = activity.getResources().getConfiguration().getLocales();
+                if (list != null && !list.isEmpty()) {
+                    return list.get(0).toLanguageTag();
+                }
+            }
+            return java.util.Locale.getDefault().getLanguage();
+        } catch (Throwable ignored) {
+            return "en";
+        }
     }
 
     public static float getBottomInsetDp(Activity activity) {
@@ -131,7 +156,9 @@ public class LangramIme {
                         | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
                 edit.setImeOptions(target == 0
                         ? EditorInfo.IME_ACTION_SEND
-                        : EditorInfo.IME_ACTION_DONE);
+                        : ((target == 4 || target == 5)
+                                ? EditorInfo.IME_ACTION_SEARCH
+                                : EditorInfo.IME_ACTION_DONE));
 
                 GradientDrawable inputBg = new GradientDrawable();
                 inputBg.setColor(inputBgColor);
@@ -179,6 +206,7 @@ public class LangramIme {
                                 && event.getAction() == KeyEvent.ACTION_DOWN;
                         if (actionId == EditorInfo.IME_ACTION_SEND
                                 || actionId == EditorInfo.IME_ACTION_DONE
+                                || actionId == EditorInfo.IME_ACTION_SEARCH
                                 || isEnter) {
                             submitAndClose(edit);
                             return true;

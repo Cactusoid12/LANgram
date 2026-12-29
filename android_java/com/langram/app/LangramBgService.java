@@ -83,9 +83,12 @@ public class LangramBgService extends Service {
                 if (nm != null) {
                     NotificationChannel ch = new NotificationChannel(
                             CHANNEL_ID,
-                            "Фоновая работа LANgram",
+                            LangramIme.getStr(this, "bg_channel_name", "LANgram Background Service"),
                             NotificationManager.IMPORTANCE_LOW);
-                    ch.setDescription("Позволяет получать уведомления, когда приложение свёрнуто");
+                    ch.setDescription(LangramIme.getStr(
+                            this,
+                            "bg_channel_desc",
+                            "Keeps LANgram connected on Wi-Fi when minimized"));
                     ch.enableVibration(false);
                     ch.enableLights(false);
                     ch.setShowBadge(false);
@@ -114,8 +117,9 @@ public class LangramBgService extends Service {
             }
 
             builder.setSmallIcon(android.R.drawable.stat_notify_chat)
-                    .setContentTitle("LANgram")
-                    .setContentText("В сети — ожидание сообщений")
+                    .setContentTitle(LangramIme.getStr(this, "app_name", "LANgram"))
+                    .setContentText(LangramIme.getStr(
+                            this, "bg_status_online", "Online — waiting for messages"))
                     .setOngoing(true)
                     .setShowWhen(false);
 

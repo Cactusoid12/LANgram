@@ -40,7 +40,11 @@ fn desktop_data_dir(profile: Option<&str>) -> Option<PathBuf> {
 }
 
 fn load_or_create_identity(data_dir: &Option<PathBuf>) -> (String, String) {
-    let fallback_name = std::env::var("USER").unwrap_or_else(|_| "ПК".to_owned());
+    let fallback_name = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| langram::i18n::tr().default_pc.clone());
     let Some(dir) = data_dir else {
         return (langram::net::generate_peer_id(), fallback_name);
     };
@@ -82,14 +86,14 @@ fn run_daemon(profile: Option<String>) {
 
     let ctx = eframe::egui::Context::default();
     let Ok((net, rx)) = langram::net::NetHandle::start(name, id.clone(), ctx) else {
-        eprintln!("LANgram daemon: ошибка запуска сети");
+        eprintln!("LANgram daemon: {}", langram::i18n::tr().err_net_start);
         return;
     };
-    eprintln!("LANgram daemon запущен: id={id} addr={}", net.display_addr());
+    eprintln!("LANgram daemon started: id={id} addr={}", net.display_addr());
     while running.load(Ordering::Relaxed) {
         while let Ok(ev) = rx.try_recv() {
             if let langram::net::NetEvent::PeerSeen { name, addr, .. } = ev {
-                eprintln!("В сети: {name} ({addr})");
+                eprintln!("Online: {name} ({addr})");
             }
         }
         thread::sleep(Duration::from_millis(500));
@@ -131,6 +135,16 @@ fn build_app_icon() -> eframe::egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    // Clean up old binary left behind after a self-update on Windows/Linux
+    if let Ok(cur_exe) = std::env::current_exe() {
+        let old_exe = PathBuf::from(format!("{}.old", cur_exe.display()));
+        if old_exe.exists() {
+            let _ = std::fs::remove_file(old_exe);
+        }
+    }
+
+    langram::i18n::set_active_language(langram::i18n::detect_system_language());
+
     let profile = parse_arg("--profile");
     if std::env::args().any(|a| a == "--daemon") {
         run_daemon(profile);

@@ -15,10 +15,12 @@ import java.io.InputStream;
 public class LangramPickerActivity extends Activity {
     private static final int REQ_PICK_AVATAR = 2001;
     private static final int REQ_PICK_MEDIA = 2002;
+    private static final int REQ_PICK_FILE = 2003;
     private static final String EXTRA_MODE = "mode";
     private static final int MODE_AVATAR = 1;
     private static final int MODE_MEDIA = 2;
-    private static final long MAX_MEDIA_BYTES = 12L * 1024L * 1024L;
+    private static final int MODE_FILE = 3;
+    private static final long MAX_MEDIA_BYTES = 25L * 1024L * 1024L;
 
     private static final Object LOCK = new Object();
     private static volatile String pendingAvatarPath = null;
@@ -46,6 +48,20 @@ public class LangramPickerActivity extends Activity {
                 try {
                     Intent i = new Intent(activity, LangramPickerActivity.class);
                     i.putExtra(EXTRA_MODE, MODE_MEDIA);
+                    activity.startActivity(i);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    public static void launchFile(final Activity activity) {
+        if (activity == null) return;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent i = new Intent(activity, LangramPickerActivity.class);
+                    i.putExtra(EXTRA_MODE, MODE_FILE);
                     activity.startActivity(i);
                 } catch (Throwable ignored) {}
             }
@@ -95,6 +111,9 @@ public class LangramPickerActivity extends Activity {
                 intent.setType("*/*");
                 intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
                 startActivityForResult(intent, REQ_PICK_MEDIA);
+            } else if (mode == MODE_FILE) {
+                intent.setType("*/*");
+                startActivityForResult(intent, REQ_PICK_FILE);
             } else {
                 intent.setType("image/*");
                 startActivityForResult(intent, REQ_PICK_AVATAR);
@@ -112,7 +131,9 @@ public class LangramPickerActivity extends Activity {
             if (requestCode == REQ_PICK_AVATAR) {
                 saveCroppedAvatar(uri);
             } else if (requestCode == REQ_PICK_MEDIA) {
-                savePickedMedia(uri);
+                savePickedMedia(uri, false);
+            } else if (requestCode == REQ_PICK_FILE) {
+                savePickedMedia(uri, true);
             }
         }
         finish();
@@ -136,7 +157,7 @@ public class LangramPickerActivity extends Activity {
         return "media";
     }
 
-    private void savePickedMedia(Uri uri) {
+    private void savePickedMedia(Uri uri, boolean forceGenericFile) {
         InputStream in = null;
         FileOutputStream out = null;
         try {
@@ -144,14 +165,19 @@ public class LangramPickerActivity extends Activity {
             String name = queryDisplayName(uri);
             String lowName = name.toLowerCase();
             String kind;
-            if ((mime != null && mime.startsWith("video/"))
+            if (forceGenericFile) {
+                kind = "file";
+            } else if ((mime != null && mime.startsWith("video/"))
                     || lowName.endsWith(".mp4") || lowName.endsWith(".webm")
                     || lowName.endsWith(".mov") || lowName.endsWith(".mkv")) {
                 kind = "video";
             } else if ((mime != null && mime.equals("image/gif")) || lowName.endsWith(".gif")) {
                 kind = "gif";
-            } else {
+            } else if ((mime != null && mime.startsWith("image/"))
+                    || lowName.endsWith(".png") || lowName.endsWith(".jpg") || lowName.endsWith(".jpeg")) {
                 kind = "image";
+            } else {
+                kind = "file";
             }
 
             File outDir = new File(getFilesDir(), "picked_media");
@@ -206,11 +232,11 @@ public class LangramPickerActivity extends Activity {
                     pendingMediaInfo = kind + "\n" + safeName + "\n" + dst.getAbsolutePath();
                 }
             } else {
-                // Copy GIF or Video directly with size limit
-                String ext = "gif".equals(kind) ? ".gif" : ".mp4";
+                // Copy GIF, Video, or generic File directly with size limit
+                String ext = "gif".equals(kind) ? ".gif" : ("video".equals(kind) ? ".mp4" : ".bin");
                 String safeName = name.replaceAll("[^a-zA-Z0-9._-]", "_");
                 if (!safeName.contains(".")) safeName = safeName + ext;
-                File dst = new File(outDir, "tmp_" + System.currentTimeMillis() + ext);
+                File dst = new File(outDir, "tmp_" + System.currentTimeMillis() + "_" + safeName);
                 in = getContentResolver().openInputStream(uri);
                 if (in == null) return;
                 out = new FileOutputStream(dst);
@@ -224,7 +250,8 @@ public class LangramPickerActivity extends Activity {
                         out = null;
                         dst.delete();
                         synchronized (LOCK) {
-                            pendingMediaInfo = "ERR:Файл слишком большой (максимум 12 МБ)";
+                            pendingMediaInfo = "ERR:" + LangramIme.getStr(
+                                    this, "err_file_too_large", "File is too large (max 25 MB)");
                         }
                         return;
                     }
@@ -237,7 +264,8 @@ public class LangramPickerActivity extends Activity {
             }
         } catch (Throwable e) {
             synchronized (LOCK) {
-                pendingMediaInfo = "ERR:Не удалось загрузить файл";
+                pendingMediaInfo = "ERR:" + LangramIme.getStr(
+                        this, "err_load_file", "Failed to load file");
             }
         } finally {
             try { if (in != null) in.close(); } catch (Throwable ignored) {}

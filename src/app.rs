@@ -1,4 +1,5 @@
 use crate::emoji::EmojiAtlas;
+use crate::i18n::{self, LanguagePref};
 use crate::media::{self, MediaAttachment, MediaCache};
 use crate::net::{self, NetEvent, NetHandle, ReplyRef};
 use chrono::Local;
@@ -32,10 +33,11 @@ impl BaseTheme {
     }
 
     fn label(self) -> &'static str {
+        let s = i18n::tr();
         match self {
-            BaseTheme::Dark => "Тёмная",
-            BaseTheme::Light => "Светлая",
-            BaseTheme::Amoled => "OLED",
+            BaseTheme::Dark => &s.theme_dark,
+            BaseTheme::Light => &s.theme_light,
+            BaseTheme::Amoled => &s.theme_amoled,
         }
     }
 
@@ -67,13 +69,14 @@ impl AccentColor {
     }
 
     fn label(self) -> &'static str {
+        let s = i18n::tr();
         match self {
-            AccentColor::Blue => "Синий",
-            AccentColor::Green => "Зелёный",
-            AccentColor::Purple => "Фиолетовый",
-            AccentColor::Orange => "Оранжевый",
-            AccentColor::Pink => "Розовый",
-            AccentColor::Teal => "Бирюзовый",
+            AccentColor::Blue => &s.accent_blue,
+            AccentColor::Green => &s.accent_green,
+            AccentColor::Purple => &s.accent_purple,
+            AccentColor::Orange => &s.accent_orange,
+            AccentColor::Pink => &s.accent_pink,
+            AccentColor::Teal => &s.accent_teal,
         }
     }
 
@@ -101,6 +104,7 @@ struct AppSettings {
     device_id: String,
     device_name: String,
     avatar_hash: Option<String>,
+    language: LanguagePref,
     theme: BaseTheme,
     accent: AccentColor,
     notifications_enabled: bool,
@@ -114,6 +118,7 @@ impl Default for AppSettings {
             device_id: net::generate_peer_id(),
             device_name: default_device_name(),
             avatar_hash: None,
+            language: LanguagePref::System,
             theme: BaseTheme::Dark,
             accent: AccentColor::Blue,
             notifications_enabled: true,
@@ -222,15 +227,16 @@ impl ChatHistory {
 }
 
 fn default_device_name() -> String {
+    let s = i18n::tr();
     let fallback = if cfg!(target_os = "android") {
-        "Телефон"
+        s.default_phone.as_str()
     } else {
-        "Участник"
+        s.default_member.as_str()
     };
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| fallback.to_owned())
 }
 
@@ -371,6 +377,8 @@ pub enum NativeImeTarget {
     Name = 1,
     ManualAddr = 2,
     Edit = 3,
+    MsgSearch = 4,
+    ChatSearch = 5,
 }
 
 pub struct NativeImeColors {
@@ -406,10 +414,21 @@ pub trait NativeImeBridge {
         None
     }
     fn pick_media(&self) {}
+    fn pick_file(&self) {}
     fn poll_picked_media(&self) -> Option<String> {
         None
     }
     fn open_external_media(&self, _filename: &str, _mime: &str) {}
+    fn has_gallery_permission(&self) -> bool {
+        true
+    }
+    fn request_gallery_permission(&self) {}
+    fn open_app_settings(&self) {}
+    fn load_android_gallery(&self) {}
+    fn poll_android_gallery(&self) -> Option<String> {
+        None
+    }
+    fn send_android_gallery_items(&self, _spec_list: &str) {}
     fn bottom_inset_dp(&self) -> f32 {
         0.0
     }
@@ -421,6 +440,23 @@ pub trait NativeImeBridge {
     fn poll_update_progress(&self) -> Option<(i32, String)> {
         None
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachTab {
+    Media,
+    Files,
+}
+
+#[derive(Clone, Debug)]
+struct GalleryItem {
+    uri: String,
+    kind: String,
+    name: String,
+    _size_bytes: u64,
+    duration: String,
+    thumb_path: PathBuf,
+    is_android_uri: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -446,6 +482,7 @@ struct UiActions {
     do_send: bool,
     do_connect: bool,
     save_name: bool,
+    set_language: Option<LanguagePref>,
     set_theme: Option<BaseTheme>,
     set_accent: Option<AccentColor>,
     save_settings: bool,
@@ -475,6 +512,12 @@ struct UiActions {
     install_update: bool,
     dismiss_update_banner: bool,
     pick_media: bool,
+    pick_file: bool,
+    toggle_attach_panel: bool,
+    send_local_attachment: Option<(PathBuf, bool)>,
+    request_gallery_perm: bool,
+    open_app_settings: bool,
+    send_selected_gallery: bool,
     start_reply: Option<(String, ReplyRef)>,
     cancel_reply: bool,
     toggle_msg_search: bool,
@@ -503,6 +546,7 @@ pub struct LanGramApp {
     chat_search: String,
     show_msg_search: bool,
     msg_search: String,
+    focus_msg_search: bool,
     editing_msg: Option<(String, u64)>,
     edit_draft: String,
     msg_action_target: Option<(String, u64, String, bool)>,
@@ -521,11 +565,18 @@ pub struct LanGramApp {
     last_gossip: Option<Instant>,
     show_soft_kb: bool,
     show_emoji_picker: bool,
+    show_attach_panel: bool,
+    attach_tab: AttachTab,
+    gallery_items: Vec<GalleryItem>,
+    gallery_selected: Vec<usize>,
+    gallery_perm_granted: bool,
+    gallery_perm_requested: bool,
+    gallery_loading: bool,
+    picker_file_items: Vec<media::LocalPickerEntry>,
     kb_target: KbTarget,
     kb_page: KbPage,
     kb_shift: bool,
     swipe_origin: Option<egui::Pos2>,
-    swipe_triggered: bool,
     emoji_atlas: EmojiAtlas,
     avatar_textures: HashMap<String, egui::TextureHandle>,
     avatar_req_at: HashMap<String, (String, Instant)>,
@@ -538,7 +589,7 @@ pub struct LanGramApp {
     desktop_update_dl_rx: Option<Receiver<Result<(), String>>>,
     media_cache: MediaCache,
     media_viewer: Option<MediaAttachment>,
-    desktop_media_rx: Option<Receiver<PathBuf>>,
+    desktop_media_rx: Option<Receiver<(PathBuf, bool)>>,
 }
 
 impl LanGramApp {
@@ -549,15 +600,20 @@ impl LanGramApp {
         native_ime: Option<Box<dyn NativeImeBridge>>,
         os_notify_callback: Option<net::BgNotifyFn>,
     ) -> Self {
+        let sys_lang = i18n::detect_system_language();
+        i18n::set_active_language(sys_lang);
+
         install_system_font(&cc.egui_ctx);
 
         let settings = AppSettings::load(&settings_path);
+        i18n::set_active_language(settings.language.resolve(sys_lang));
+
         let (net, rx) = NetHandle::start(
             settings.device_name.clone(),
             settings.device_id.clone(),
             cc.egui_ctx.clone(),
         )
-        .expect("Ошибка запуска сети");
+        .unwrap_or_else(|_| panic!("{}", i18n::tr().err_net_start));
 
         if let Some(cb) = &os_notify_callback {
             net.set_bg_notify(std::sync::Arc::clone(cb));
@@ -675,6 +731,7 @@ impl LanGramApp {
             chat_search: String::new(),
             show_msg_search: false,
             msg_search: String::new(),
+            focus_msg_search: false,
             editing_msg: None,
             edit_draft: String::new(),
             msg_action_target: None,
@@ -693,11 +750,18 @@ impl LanGramApp {
             last_gossip: None,
             show_soft_kb: false,
             show_emoji_picker: false,
+            show_attach_panel: false,
+            attach_tab: AttachTab::Media,
+            gallery_items: Vec::new(),
+            gallery_selected: Vec::new(),
+            gallery_perm_granted: false,
+            gallery_perm_requested: false,
+            gallery_loading: false,
+            picker_file_items: Vec::new(),
             kb_target: KbTarget::Chat,
             kb_page: KbPage::Ru,
             kb_shift: false,
             swipe_origin: None,
-            swipe_triggered: false,
             emoji_atlas: EmojiAtlas::new(),
             avatar_textures,
             avatar_req_at: HashMap::new(),
@@ -770,26 +834,37 @@ impl LanGramApp {
             hint: color_to_argb(pal.text_muted),
             accent: color_to_argb(pal.accent),
         };
+        let s = i18n::tr();
         let (initial, hint, submit) = match target {
             NativeImeTarget::Chat => (
                 self.draft.as_str(),
-                "Написать сообщение...",
-                "Отпр",
+                s.write_message_hint.as_str(),
+                s.send_short.as_str(),
             ),
             NativeImeTarget::Name => (
                 self.name_draft.as_str(),
-                "Имя устройства",
+                s.device_name_section.as_str(),
                 "OK",
             ),
             NativeImeTarget::ManualAddr => (
                 self.manual_addr.as_str(),
-                "IP:порт вручную",
+                s.manual_addr_hint.as_str(),
                 "+",
             ),
             NativeImeTarget::Edit => (
                 self.edit_draft.as_str(),
-                "Изменить сообщение...",
-                "Сохр",
+                s.edit_message_hint.as_str(),
+                s.save_short.as_str(),
+            ),
+            NativeImeTarget::MsgSearch => (
+                self.msg_search.as_str(),
+                s.search_messages_hint.as_str(),
+                s.ime_find_btn.as_str(),
+            ),
+            NativeImeTarget::ChatSearch => (
+                self.chat_search.as_str(),
+                s.search_chats_hint.as_str(),
+                s.ime_find_btn.as_str(),
             ),
         };
         bridge.show(initial, hint, submit, target, colors);
@@ -967,7 +1042,7 @@ impl LanGramApp {
         let body = if self.settings.notification_preview {
             truncate_chars(text, 56)
         } else {
-            "Новое сообщение".to_owned()
+            i18n::tr().new_message.clone()
         };
         self.toast = Some(NotificationToast {
             chat_id,
@@ -1001,7 +1076,7 @@ impl LanGramApp {
                     let entry = self.peers.entry(id.clone()).or_insert(Peer {
                         id: id.clone(),
                         name: if name.is_empty() {
-                            "Участник".to_owned()
+                            i18n::tr().default_member.clone()
                         } else {
                             name.clone()
                         },
@@ -1154,7 +1229,7 @@ impl LanGramApp {
 
                     if !viewing_this || !window_focused {
                         let title = if is_group {
-                            format!("Общий чат · {}", from_name)
+                            i18n::fmt1(&i18n::tr().general_chat_sender_fmt, &from_name)
                         } else {
                             from_name
                         };
@@ -1236,8 +1311,9 @@ impl LanGramApp {
                     );
 
                     if !viewing_this || !window_focused {
+                        let s = i18n::tr();
                         let title = if is_group {
-                            format!("Общий чат · {}", from_name)
+                            i18n::fmt1(&s.general_chat_sender_fmt, &from_name)
                         } else {
                             from_name
                         };
@@ -1245,9 +1321,10 @@ impl LanGramApp {
                             caption
                         } else {
                             match kind.as_str() {
-                                "video" => format!("Видео: {}", filename),
-                                "gif" => "GIF-анимация".to_owned(),
-                                _ => "Фотография".to_owned(),
+                                "video" => i18n::fmt1(&s.media_video_fmt, &filename),
+                                "gif" => s.media_gif.clone(),
+                                "file" => format!("{}: {}", s.media_file, filename),
+                                _ => s.media_photo.clone(),
                             }
                         };
                         self.trigger_notification(ctx, chat_id, title, &preview, bg_notified);
@@ -1545,7 +1622,7 @@ impl LanGramApp {
             self.net.set_name(cleaned);
             self.settings.save(&self.settings_path);
             self.status_notice =
-                Some(("Имя устройства сохранено".to_owned(), false, Instant::now()));
+                Some((i18n::tr().device_name_saved.clone(), false, Instant::now()));
         }
         self.name_draft = self.settings.device_name.clone();
     }
@@ -1563,7 +1640,7 @@ impl LanGramApp {
         peers
     }
 
-    fn handle_back_gesture(&mut self, ctx: &egui::Context, is_mobile: bool, pal: Palette, actions: &mut UiActions) {
+    fn handle_back_gesture(&mut self, ctx: &egui::Context, is_mobile: bool, _pal: Palette, actions: &mut UiActions) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.media_viewer.is_some() {
                 self.media_viewer = None;
@@ -1572,10 +1649,15 @@ impl LanGramApp {
             if self.show_msg_search {
                 self.show_msg_search = false;
                 self.msg_search.clear();
+                self.hide_native_ime();
                 return;
             }
             if self.show_emoji_picker {
                 self.show_emoji_picker = false;
+                return;
+            }
+            if self.show_attach_panel {
+                self.show_attach_panel = false;
                 return;
             }
             if self.msg_action_target.is_some() {
@@ -1604,79 +1686,12 @@ impl LanGramApp {
         }
 
         if !is_mobile || (!self.show_settings && !self.mobile_in_chat) {
-            self.swipe_origin = None;
-            self.swipe_triggered = false;
             return;
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             actions.go_back = true;
-            return;
-        }
-
-        let screen = ctx.screen_rect();
-        let bottom_reserve = if self.show_soft_kb || self.ime_open {
-            (screen.height() * 0.55).max(240.0)
-        } else {
-            72.0
-        };
-        let mut indicator: Option<(egui::Pos2, &str)> = None;
-
-        ctx.input(|i| {
-            let p = &i.pointer;
-            if p.any_pressed() {
-                if let Some(origin) = p.press_origin() {
-                    if origin.y < screen.bottom() - bottom_reserve {
-                        self.swipe_origin = Some(origin);
-                        self.swipe_triggered = false;
-                    }
-                }
-            }
-            if (p.any_down() || p.any_released()) && !self.swipe_triggered {
-                if let (Some(origin), Some(pos)) =
-                    (self.swipe_origin, p.latest_pos().or_else(|| p.interact_pos()))
-                {
-                    let dx = pos.x - origin.x;
-                    let dy = pos.y - origin.y;
-                    let from_right = origin.x >= screen.right() - 72.0;
-                    let from_left = origin.x <= screen.left() + 72.0;
-
-                    if dx <= -20.0 && dx.abs() > dy.abs() * 1.2 {
-                        indicator = Some((egui::pos2(screen.right() - 22.0, origin.y), "←"));
-                    } else if dx >= 20.0 && dx.abs() > dy.abs() * 1.2 {
-                        indicator = Some((egui::pos2(screen.left() + 22.0, origin.y), "→"));
-                    }
-
-                    let edge_back = (from_right && dx <= -40.0 && dx.abs() > dy.abs() * 1.15)
-                        || (from_left && dx >= 40.0 && dx.abs() > dy.abs() * 1.15);
-                    let body_back = dx.abs() >= 78.0 && dx.abs() > dy.abs() * 1.45;
-
-                    if edge_back || body_back {
-                        actions.go_back = true;
-                        self.swipe_triggered = true;
-                    }
-                }
-            }
-            if !p.any_down() {
-                self.swipe_origin = None;
-                self.swipe_triggered = false;
-            }
-        });
-
-        if let Some((center, arrow)) = indicator {
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("swipe_back_indicator"),
-            ));
-            painter.circle_filled(center, 18.0, pal.accent);
-            painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                arrow,
-                egui::FontId::proportional(18.0),
-                egui::Color32::WHITE,
-            );
         }
     }
 
@@ -1716,12 +1731,13 @@ impl LanGramApp {
                         } else {
                             pal.text
                         };
+                        let s = i18n::tr();
                         let btn_h = if is_mobile { 34.0 } else { 28.0 };
                         if ui
                             .add_sized(
-                                [92.0, btn_h],
+                                [98.0, btn_h],
                                 egui::Button::new(
-                                    egui::RichText::new("Настройки").size(12.5).color(btn_fg),
+                                    egui::RichText::new(&s.settings).size(12.5).color(btn_fg),
                                 )
                                 .fill(btn_bg)
                                 .rounding(egui::Rounding::same(8.0)),
@@ -1747,10 +1763,11 @@ impl LanGramApp {
                 ui.horizontal(|ui| {
                     let btn_sz = if is_mobile { 34.0 } else { 26.0 };
                     let w = (ui.available_width() - btn_sz - 10.0).max(90.0);
+                    let s = i18n::tr();
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.manual_addr)
                             .desired_width(w)
-                            .hint_text("IP:порт вручную"),
+                            .hint_text(&s.manual_addr_hint),
                     );
                     if is_mobile && (resp.clicked() || resp.gained_focus()) {
                         actions.request_system_ime = Some(NativeImeTarget::ManualAddr);
@@ -1780,17 +1797,18 @@ impl LanGramApp {
                 }
 
                 ui.add_space(4.0);
+                let s = i18n::tr();
                 let addr_str = self.net.display_addr();
                 if ui
                     .add(
                         egui::Label::new(
-                            egui::RichText::new(format!("Мой адрес: {}", addr_str))
+                            egui::RichText::new(i18n::fmt1(&s.my_address_fmt, &addr_str))
                                 .size(11.5)
                                 .color(pal.text_muted),
                         )
                         .sense(egui::Sense::click()),
                     )
-                    .on_hover_text("Нажмите, чтобы скопировать")
+                    .on_hover_text(&s.click_to_copy)
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
@@ -1809,13 +1827,17 @@ impl LanGramApp {
                 .inner_margin(egui::Margin::symmetric(10.0, 7.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let s = i18n::tr();
                         match &self.update_state {
                             UpdateState::Available { version, .. } => {
                                 ui.label(
-                                    egui::RichText::new(format!("Доступна v{}", version))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(pal.text),
+                                    egui::RichText::new(i18n::fmt1(
+                                        &s.update_available_short_fmt,
+                                        version,
+                                    ))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(pal.text),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1836,7 +1858,7 @@ impl LanGramApp {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    egui::RichText::new("Обновить")
+                                                    egui::RichText::new(&s.update_btn)
                                                         .size(12.0)
                                                         .color(egui::Color32::WHITE),
                                                 )
@@ -1853,9 +1875,9 @@ impl LanGramApp {
                             }
                             UpdateState::Downloading { version, progress } => {
                                 let label = if *progress > 0 {
-                                    format!("Загрузка v{}... {}%", version, progress)
+                                    i18n::fmt2(&s.downloading_pct_fmt, version, progress)
                                 } else {
-                                    format!("Загрузка v{}...", version)
+                                    i18n::fmt1(&s.downloading_fmt, version)
                                 };
                                 ui.label(
                                     egui::RichText::new(label)
@@ -1877,22 +1899,28 @@ impl LanGramApp {
                 egui::Frame::none()
                     .fill(pal.bg_input)
                     .rounding(egui::Rounding::same(10.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let w = (ui.available_width()
                                 - if self.chat_search.is_empty() { 4.0 } else { 24.0 })
                                 .max(60.0);
-                            ui.add(
+                            let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.chat_search)
                                     .frame(false)
+                                    .margin(egui::vec2(2.0, 5.0))
                                     .desired_width(w)
                                     .hint_text(
-                                        egui::RichText::new("Поиск чатов...")
+                                        egui::RichText::new(&i18n::tr().search_chats_hint)
                                             .size(12.5)
                                             .color(pal.text_muted),
                                     ),
                             );
+                            if is_mobile
+                                && (resp.clicked() || (resp.gained_focus() && !self.ime_open))
+                            {
+                                actions.request_system_ime = Some(NativeImeTarget::ChatSearch);
+                            }
                             if !self.chat_search.is_empty()
                                 && ui
                                     .add(
@@ -1917,13 +1945,14 @@ impl LanGramApp {
             .id_source("chat_list_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let s = i18n::tr();
                 let gen_last = self.messages.get(GENERAL_CHAT_ID).and_then(|q| q.back());
                 let gen_draft = self
                     .drafts
                     .get(GENERAL_CHAT_ID)
                     .filter(|d| !d.trim().is_empty());
                 let gen_preview = if let Some(d) = gen_draft {
-                    format!("Черновик: {}", truncate_chars(d, 20))
+                    i18n::fmt1(&s.draft_prefix_fmt, truncate_chars(d, 20))
                 } else {
                     gen_last
                         .map(|m| {
@@ -1931,16 +1960,17 @@ impl LanGramApp {
                                 m.text.clone()
                             } else if let Some(att) = &m.media {
                                 match att.kind.as_str() {
-                                    "video" => "Видео".to_owned(),
+                                    "video" => s.media_video.clone(),
                                     "gif" => "GIF".to_owned(),
-                                    _ => "Фото".to_owned(),
+                                    "file" => s.media_file.clone(),
+                                    _ => s.media_photo_short.clone(),
                                 }
                             } else {
                                 String::new()
                             };
                             truncate_chars(&format!("{}: {}", m.sender_name, body), 28)
                         })
-                        .unwrap_or_else(|| format!("В сети: {}", online_count))
+                        .unwrap_or_else(|| i18n::fmt1(&s.online_count_sidebar_fmt, online_count))
                 };
                 let gen_time = gen_last.map(|m| m.time.as_str()).unwrap_or("");
                 let gen_unread = self.unread.get(GENERAL_CHAT_ID).copied().unwrap_or(0);
@@ -1949,13 +1979,14 @@ impl LanGramApp {
                     && self.selected_chat == GENERAL_CHAT_ID;
 
                 let mut shown_any = false;
-                if query.is_empty() || "общий чат (wi-fi)".contains(&query) {
+                let gen_title_lower = s.general_chat.to_lowercase();
+                if query.is_empty() || gen_title_lower.contains(&query) {
                     shown_any = true;
                     if draw_chat_row(
                         ui,
                         pal,
                         is_mobile,
-                        "Общий чат (Wi-Fi)",
+                        &s.general_chat,
                         &gen_preview,
                         gen_time,
                         "#",
@@ -1973,18 +2004,16 @@ impl LanGramApp {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            egui::RichText::new("Поиск устройств в Wi-Fi...")
+                            egui::RichText::new(&s.searching_devices)
                                 .size(13.5)
                                 .strong()
                                 .color(pal.text_muted),
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new(
-                                "Откройте LANgram на втором\nустройстве в той же сети",
-                            )
-                            .size(12.0)
-                            .color(pal.text_muted),
+                            egui::RichText::new(&s.open_on_second_device)
+                                .size(12.0)
+                                .color(pal.text_muted),
                         );
                     });
                 } else {
@@ -1999,19 +2028,24 @@ impl LanGramApp {
                             .get(peer_id)
                             .filter(|d| !d.trim().is_empty());
                         let preview = if let Some(d) = peer_draft {
-                            format!("Черновик: {}", truncate_chars(d, 20))
+                            i18n::fmt1(&s.draft_prefix_fmt, truncate_chars(d, 20))
                         } else {
                             last.map(|m| {
                                 if !m.text.is_empty() {
                                     truncate_chars(&m.text, 28)
                                 } else if let Some(att) = &m.media {
                                     match att.kind.as_str() {
-                                        "video" => format!(
-                                            "Видео: {}",
+                                        "video" => i18n::fmt1(
+                                            &s.media_video_fmt,
+                                            truncate_chars(&att.filename, 18),
+                                        ),
+                                        "gif" => s.media_gif.clone(),
+                                        "file" => format!(
+                                            "{}: {}",
+                                            s.media_file,
                                             truncate_chars(&att.filename, 18)
                                         ),
-                                        "gif" => "GIF-анимация".to_owned(),
-                                        _ => "Фотография".to_owned(),
+                                        _ => s.media_photo.clone(),
                                     }
                                 } else {
                                     String::new()
@@ -2019,9 +2053,9 @@ impl LanGramApp {
                             })
                             .unwrap_or_else(|| {
                                 if *online {
-                                    "в сети".to_owned()
+                                    s.status_online.clone()
                                 } else {
-                                    "не в сети".to_owned()
+                                    s.status_offline.clone()
                                 }
                             })
                         };
@@ -2052,7 +2086,7 @@ impl LanGramApp {
                         ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                egui::RichText::new("Чаты не найдены")
+                                egui::RichText::new(&s.no_chats_found)
                                     .size(13.0)
                                     .color(pal.text_muted),
                             );
@@ -2070,11 +2104,12 @@ impl LanGramApp {
         online_count: usize,
         actions: &mut UiActions,
     ) {
+        let s = i18n::tr();
         let is_group = self.selected_chat == GENERAL_CHAT_ID;
         let (header_title, header_sub, header_color, header_initial, is_online) = if is_group {
             (
-                "Общий чат (Wi-Fi)".to_owned(),
-                format!("{} в сети", online_count),
+                s.general_chat.clone(),
+                i18n::fmt1(&s.online_count_header_fmt, online_count),
                 pal.accent,
                 "#".to_owned(),
                 online_count > 0,
@@ -2083,16 +2118,22 @@ impl LanGramApp {
             (
                 p.name.clone(),
                 if p.online {
-                    "в сети".to_owned()
+                    s.status_online.clone()
                 } else {
-                    "не в сети".to_owned()
+                    s.status_offline.clone()
                 },
                 avatar_color(&p.id),
                 first_initial(&p.name),
                 p.online,
             )
         } else {
-            ("Чат".to_owned(), "".to_owned(), pal.accent, "?".to_owned(), false)
+            (
+                s.chat_fallback_title.clone(),
+                "".to_owned(),
+                pal.accent,
+                "?".to_owned(),
+                false,
+            )
         };
 
         let other_unread: usize = self
@@ -2200,7 +2241,7 @@ impl LanGramApp {
                                     .fill(if ru_open { pal.accent } else { pal.bg_input })
                                     .rounding(egui::Rounding::same(8.0)),
                                 )
-                                .on_hover_text("Запасная встроенная клавиатура RU / EN")
+                                .on_hover_text(&s.fallback_kb_tooltip)
                                 .clicked()
                             {
                                 actions.toggle_kb = Some(KbTarget::Chat);
@@ -2209,9 +2250,9 @@ impl LanGramApp {
                         let search_sz = if is_mobile { 36.0 } else { 30.0 };
                         if ui
                             .add_sized(
-                                [if is_mobile { 46.0 } else { 52.0 }, search_sz],
+                                [if is_mobile { 54.0 } else { 60.0 }, search_sz],
                                 egui::Button::new(
-                                    egui::RichText::new("Поиск")
+                                    egui::RichText::new(&s.search_btn)
                                         .size(11.0)
                                         .color(if self.show_msg_search {
                                             egui::Color32::WHITE
@@ -2226,7 +2267,7 @@ impl LanGramApp {
                                 })
                                 .rounding(egui::Rounding::same(8.0)),
                             )
-                            .on_hover_text("Поиск по сообщениям в этом чате")
+                            .on_hover_text(&s.search_in_chat_tooltip)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -2239,20 +2280,37 @@ impl LanGramApp {
                     egui::Frame::none()
                         .fill(pal.bg_input)
                         .rounding(egui::Rounding::same(9.0))
-                        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let w = (ui.available_width() - 24.0).max(80.0);
-                                ui.add(
+                                let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.msg_search)
                                         .frame(false)
+                                        .margin(egui::vec2(2.0, 5.0))
                                         .desired_width(w)
                                         .hint_text(
-                                            egui::RichText::new("Поиск по сообщениям...")
+                                            egui::RichText::new(&s.search_messages_hint)
                                                 .size(12.5)
                                                 .color(pal.text_muted),
                                         ),
                                 );
+                                let mut auto_open_ime = false;
+                                if self.focus_msg_search {
+                                    resp.request_focus();
+                                    self.focus_msg_search = false;
+                                    auto_open_ime = true;
+                                }
+                                if is_mobile
+                                    && (auto_open_ime
+                                        || resp.clicked()
+                                        || (resp.gained_focus() && !self.ime_open))
+                                {
+                                    self.show_emoji_picker = false;
+                                    self.show_attach_panel = false;
+                                    actions.hide_kb = true;
+                                    actions.request_system_ime = Some(NativeImeTarget::MsgSearch);
+                                }
                                 if ui
                                     .add(
                                         egui::Button::new(
@@ -2294,10 +2352,13 @@ impl LanGramApp {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.label(
-                                    egui::RichText::new(format!("Ответ · {}", reply.sender_name))
-                                        .size(11.0)
-                                        .strong()
-                                        .color(pal.accent),
+                                    egui::RichText::new(i18n::fmt1(
+                                        &s.reply_header_fmt,
+                                        &reply.sender_name,
+                                    ))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(pal.accent),
                                 );
                                 ui.label(
                                     egui::RichText::new(truncate_chars(&reply.preview, 44))
@@ -2331,7 +2392,7 @@ impl LanGramApp {
                     if chat_id == &self.selected_chat {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("Редактирование сообщения")
+                                egui::RichText::new(&s.editing_message)
                                     .size(11.5)
                                     .strong()
                                     .color(pal.accent),
@@ -2377,7 +2438,7 @@ impl LanGramApp {
                         .rect_filled(kb_rect, egui::Rounding::same(10.0), kb_fill);
                     paint_kb_icon(ui.painter(), kb_rect.center(), kb_fg);
                     if kb_resp
-                        .on_hover_text("Открыть системную клавиатуру телефона")
+                        .on_hover_text(&s.open_sys_kb_tooltip)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
@@ -2427,7 +2488,7 @@ impl LanGramApp {
                         );
                     }
                     if em_resp
-                        .on_hover_text("Эмодзи")
+                        .on_hover_text(&s.emoji_tooltip)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
@@ -2440,7 +2501,9 @@ impl LanGramApp {
                         egui::vec2(attach_d, attach_d),
                         egui::Sense::click(),
                     );
-                    let at_bg = if at_resp.hovered() {
+                    let at_bg = if self.show_attach_panel {
+                        pal.accent
+                    } else if at_resp.hovered() {
                         pal.bg_hover
                     } else {
                         pal.bg_input
@@ -2452,14 +2515,18 @@ impl LanGramApp {
                         egui::Align2::CENTER_CENTER,
                         "+",
                         egui::FontId::proportional(20.0),
-                        pal.accent,
+                        if self.show_attach_panel {
+                            egui::Color32::WHITE
+                        } else {
+                            pal.accent
+                        },
                     );
                     if at_resp
-                        .on_hover_text("Прикрепить фото, GIF или видео")
+                        .on_hover_text(&s.attach_tooltip)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        actions.pick_media = true;
+                        actions.toggle_attach_panel = true;
                     }
 
                     ui.add_space(4.0);
@@ -2483,9 +2550,9 @@ impl LanGramApp {
                                 &mut self.draft
                             };
                             let hint = if is_editing_here {
-                                "Изменить сообщение..."
+                                s.edit_message_hint.as_str()
                             } else {
-                                "Написать сообщение..."
+                                s.write_message_hint.as_str()
                             };
                             let resp = ui.add(
                                 egui::TextEdit::singleline(buf)
@@ -2498,14 +2565,19 @@ impl LanGramApp {
                                 && (resp.clicked() || resp.gained_focus())
                             {
                                 self.show_emoji_picker = false;
+                                self.show_attach_panel = false;
                                 actions.request_system_ime = Some(if is_editing_here {
                                     NativeImeTarget::Edit
                                 } else {
                                     NativeImeTarget::Chat
                                 });
                             }
-                            if !is_mobile && self.show_emoji_picker && resp.clicked() {
+                            if !is_mobile
+                                && (self.show_emoji_picker || self.show_attach_panel)
+                                && resp.clicked()
+                            {
                                 self.show_emoji_picker = false;
+                                self.show_attach_panel = false;
                             }
                             if self.focus_input {
                                 resp.request_focus();
@@ -2573,6 +2645,469 @@ impl LanGramApp {
                     }
                 });
 
+                if self.show_attach_panel {
+                    ui.add_space(8.0);
+                    let screen_h = ui.ctx().screen_rect().height();
+                    let panel_h = if is_mobile {
+                        (screen_h * 0.40).clamp(250.0, 350.0)
+                    } else {
+                        270.0
+                    };
+                    // Tab header: Media | Files + close
+                    ui.horizontal(|ui| {
+                        let tab_w = if is_mobile { 104.0 } else { 96.0 };
+                        for (tab, label) in [
+                            (AttachTab::Media, s.tab_media.as_str()),
+                            (AttachTab::Files, s.tab_files.as_str()),
+                        ] {
+                            let active = self.attach_tab == tab;
+                            if ui
+                                .add_sized(
+                                    [tab_w, 30.0],
+                                    egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(if active {
+                                                egui::Color32::WHITE
+                                            } else {
+                                                pal.text_muted
+                                            }),
+                                    )
+                                    .fill(if active { pal.accent } else { pal.bg_input })
+                                    .rounding(egui::Rounding::same(8.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.attach_tab = tab;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("×")
+                                            .size(16.0)
+                                            .color(pal.text_muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                self.show_attach_panel = false;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    match self.attach_tab {
+                        AttachTab::Media => {
+                            if !self.gallery_perm_granted && self.native_ime.is_some() {
+                                let box_h = (panel_h - 44.0).max(150.0);
+                                ui.allocate_ui(egui::vec2(ui.available_width(), box_h), |ui| {
+                                    ui.add_space(22.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&s.gallery_perm_title)
+                                                .size(14.5)
+                                                .strong()
+                                                .color(pal.text),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(&s.gallery_perm_desc)
+                                                .size(12.5)
+                                                .color(pal.text_muted),
+                                        );
+                                        ui.add_space(14.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(8.0);
+                                            if ui
+                                                .add_sized(
+                                                    [160.0, 36.0],
+                                                    egui::Button::new(
+                                                        egui::RichText::new(
+                                                            &s.gallery_perm_allow_btn,
+                                                        )
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(pal.accent)
+                                                    .rounding(egui::Rounding::same(9.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.request_gallery_perm = true;
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    [120.0, 36.0],
+                                                    egui::Button::new(
+                                                        egui::RichText::new(&s.settings)
+                                                            .size(12.5)
+                                                            .color(pal.text),
+                                                    )
+                                                    .fill(pal.bg_input)
+                                                    .rounding(egui::Rounding::same(9.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.open_app_settings = true;
+                                            }
+                                        });
+                                    });
+                                });
+                            } else {
+                                if self.native_ime.is_none() {
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width(), 32.0],
+                                            egui::Button::new(
+                                                egui::RichText::new(&s.desktop_pick_media_btn)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(pal.accent)
+                                            .rounding(egui::Rounding::same(9.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.pick_media = true;
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                                let desktop_btn_h = if self.native_ime.is_none() { 38.0 } else { 0.0 };
+                                let has_sel = !self.gallery_selected.is_empty();
+                                let footer_h = if has_sel { 44.0 } else { 0.0 };
+                                let list_h =
+                                    (panel_h - 46.0 - footer_h - desktop_btn_h).max(110.0);
+                                egui::ScrollArea::vertical()
+                                    .id_source("attach_media_scroll")
+                                    .min_scrolled_height(list_h)
+                                    .max_height(list_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if self.gallery_loading && self.gallery_items.is_empty() {
+                                            ui.add_space(40.0);
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&s.gallery_loading)
+                                                        .size(13.0)
+                                                        .color(pal.text_muted),
+                                                );
+                                            });
+                                        } else if self.gallery_items.is_empty() {
+                                            ui.add_space(36.0);
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&s.gallery_empty)
+                                                        .size(13.0)
+                                                        .color(pal.text_muted),
+                                                );
+                                            });
+                                        } else {
+                                            let items = self.gallery_items.clone();
+                                            let cols = if is_mobile { 4.0 } else { 5.0 };
+                                            let gap = 5.0_f32;
+                                            let avail = ui.available_width();
+                                            let cell = ((avail - gap * (cols - 1.0) - 6.0) / cols)
+                                                .clamp(68.0, 110.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                                                for (idx, item) in items.iter().enumerate() {
+                                                    let (r, resp) = ui.allocate_exact_size(
+                                                        egui::vec2(cell, cell),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        r,
+                                                        egui::Rounding::same(8.0),
+                                                        pal.bg_input,
+                                                    );
+                                                    let thumb_ok = !item.thumb_path.as_os_str().is_empty()
+                                                        && self
+                                                            .media_cache
+                                                            .get_thumb(ui.ctx(), &item.thumb_path)
+                                                            .map(|tid| {
+                                                                ui.painter().image(
+                                                                    tid,
+                                                                    r,
+                                                                    egui::Rect::from_min_max(
+                                                                        egui::pos2(0.0, 0.0),
+                                                                        egui::pos2(1.0, 1.0),
+                                                                    ),
+                                                                    egui::Color32::WHITE,
+                                                                );
+                                                            })
+                                                            .is_some();
+                                                    if !thumb_ok && item.kind == "video" {
+                                                        let play_c = egui::pos2(
+                                                            r.center().x,
+                                                            r.center().y - 6.0,
+                                                        );
+                                                        ui.painter().circle_filled(
+                                                            play_c,
+                                                            14.0,
+                                                            pal.accent,
+                                                        );
+                                                        let tri = vec![
+                                                            egui::pos2(play_c.x - 3.5, play_c.y - 5.5),
+                                                            egui::pos2(play_c.x + 6.0, play_c.y),
+                                                            egui::pos2(play_c.x - 3.5, play_c.y + 5.5),
+                                                        ];
+                                                        ui.painter().add(egui::Shape::convex_polygon(
+                                                            tri,
+                                                            egui::Color32::WHITE,
+                                                            egui::Stroke::NONE,
+                                                        ));
+                                                    }
+                                                    if item.kind == "video" {
+                                                        let dur_label = if item.duration.is_empty() {
+                                                            "▶".to_owned()
+                                                        } else {
+                                                            format!("▶ {}", item.duration)
+                                                        };
+                                                        let badge_w = (dur_label.len() as f32 * 6.5 + 10.0)
+                                                            .clamp(28.0, cell - 8.0);
+                                                        let b = egui::Rect::from_min_size(
+                                                            egui::pos2(
+                                                                r.right() - badge_w - 4.0,
+                                                                r.bottom() - 20.0,
+                                                            ),
+                                                            egui::vec2(badge_w, 16.0),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            b,
+                                                            egui::Rounding::same(5.0),
+                                                            egui::Color32::from_black_alpha(175),
+                                                        );
+                                                        ui.painter().text(
+                                                            b.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            dur_label,
+                                                            egui::FontId::proportional(10.0),
+                                                            egui::Color32::WHITE,
+                                                        );
+                                                    } else if item.kind == "gif" {
+                                                        let b = egui::Rect::from_min_size(
+                                                            egui::pos2(r.left() + 4.0, r.top() + 4.0),
+                                                            egui::vec2(28.0, 15.0),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            b,
+                                                            egui::Rounding::same(4.0),
+                                                            egui::Color32::from_black_alpha(175),
+                                                        );
+                                                        ui.painter().text(
+                                                            b.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            "GIF",
+                                                            egui::FontId::proportional(9.5),
+                                                            egui::Color32::WHITE,
+                                                        );
+                                                    }
+
+                                                    // Selection badge (1, 2, 3...)
+                                                    let sel_pos = self
+                                                        .gallery_selected
+                                                        .iter()
+                                                        .position(|&s| s == idx);
+                                                    let circle_c = egui::pos2(
+                                                        r.right() - 13.0,
+                                                        r.top() + 13.0,
+                                                    );
+                                                    if let Some(order) = sel_pos {
+                                                        ui.painter().rect_stroke(
+                                                            r,
+                                                            egui::Rounding::same(8.0),
+                                                            egui::Stroke::new(2.5_f32, pal.accent),
+                                                        );
+                                                        ui.painter().circle_filled(
+                                                            circle_c,
+                                                            10.0,
+                                                            pal.accent,
+                                                        );
+                                                        ui.painter().text(
+                                                            circle_c,
+                                                            egui::Align2::CENTER_CENTER,
+                                                            (order + 1).to_string(),
+                                                            egui::FontId::proportional(11.0),
+                                                            egui::Color32::WHITE,
+                                                        );
+                                                    } else {
+                                                        ui.painter().circle_filled(
+                                                            circle_c,
+                                                            9.0,
+                                                            egui::Color32::from_black_alpha(95),
+                                                        );
+                                                        ui.painter().circle_stroke(
+                                                            circle_c,
+                                                            9.0,
+                                                            egui::Stroke::new(
+                                                                1.5_f32,
+                                                                egui::Color32::WHITE,
+                                                            ),
+                                                        );
+                                                    }
+
+                                                    if resp
+                                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                        .clicked()
+                                                    {
+                                                        if let Some(pos) = sel_pos {
+                                                            self.gallery_selected.remove(pos);
+                                                        } else if self.gallery_selected.len() < 10 {
+                                                            self.gallery_selected.push(idx);
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+
+                                if has_sel {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        let count = self.gallery_selected.len();
+                                        let send_w = (ui.available_width() - 96.0).max(120.0);
+                                        if ui
+                                            .add_sized(
+                                                [send_w, 36.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new(i18n::fmt1(
+                                                        &s.send_selected_fmt,
+                                                        count,
+                                                    ))
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(pal.accent)
+                                                .rounding(egui::Rounding::same(10.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            actions.send_selected_gallery = true;
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                [88.0, 36.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new(&s.reset_btn)
+                                                        .size(12.5)
+                                                        .color(pal.text_muted),
+                                                )
+                                                .fill(pal.bg_input)
+                                                .rounding(egui::Rounding::same(10.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.gallery_selected.clear();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        AttachTab::Files => {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 34.0],
+                                    egui::Button::new(
+                                        egui::RichText::new(&s.pick_any_file_btn)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(pal.accent)
+                                    .rounding(egui::Rounding::same(9.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                actions.pick_file = true;
+                            }
+                            ui.add_space(6.0);
+                            let list_h = (panel_h - 82.0).max(120.0);
+                            egui::ScrollArea::vertical()
+                                .id_source("attach_files_scroll")
+                                .min_scrolled_height(list_h)
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if self.picker_file_items.is_empty() {
+                                        ui.add_space(28.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(&s.pick_any_file_hint)
+                                                    .size(12.5)
+                                                    .color(pal.text_muted),
+                                            );
+                                        });
+                                    } else {
+                                        let items = self.picker_file_items.clone();
+                                        for item in &items {
+                                            let (badge_txt, badge_col) =
+                                                media::file_badge(&item.name);
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                egui::vec2(ui.available_width(), 44.0),
+                                                egui::Sense::click(),
+                                            );
+                                            if resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    r,
+                                                    egui::Rounding::same(8.0),
+                                                    pal.bg_hover,
+                                                );
+                                            }
+                                            let br = egui::Rect::from_min_size(
+                                                egui::pos2(r.left() + 6.0, r.top() + 6.0),
+                                                egui::vec2(38.0, 32.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                br,
+                                                egui::Rounding::same(7.0),
+                                                badge_col,
+                                            );
+                                            ui.painter().text(
+                                                br.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                badge_txt,
+                                                egui::FontId::proportional(10.5),
+                                                egui::Color32::WHITE,
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(r.left() + 52.0, r.top() + 14.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                truncate_chars(&item.name, 30),
+                                                egui::FontId::proportional(12.5),
+                                                pal.text,
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(r.left() + 52.0, r.top() + 31.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                media::format_size(item.size_bytes),
+                                                egui::FontId::proportional(11.0),
+                                                pal.text_muted,
+                                            );
+                                            if resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                actions.send_local_attachment =
+                                                    Some((item.path.clone(), true));
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                }
+
                 if self.show_emoji_picker {
                     ui.add_space(8.0);
                     let screen_h = ui.ctx().screen_rect().height();
@@ -2638,7 +3173,7 @@ impl LanGramApp {
                         pal,
                         self.kb_page,
                         self.kb_shift,
-                        "Отпр",
+                        &s.send_short,
                         actions,
                         false,
                     );
@@ -2720,9 +3255,16 @@ impl LanGramApp {
                                             truncate_chars(&msg.text, 56)
                                         } else if let Some(att) = &msg.media {
                                             match att.kind.as_str() {
-                                                "video" => format!("Видео: {}", att.filename),
-                                                "gif" => "GIF-анимация".to_owned(),
-                                                _ => "Фотография".to_owned(),
+                                                "video" => i18n::fmt1(
+                                                    &s.media_video_fmt,
+                                                    &att.filename,
+                                                ),
+                                                "gif" => s.media_gif.clone(),
+                                                "file" => format!(
+                                                    "{}: {}",
+                                                    s.media_file, att.filename
+                                                ),
+                                                _ => s.media_photo.clone(),
                                             }
                                         } else {
                                             String::new()
@@ -2750,7 +3292,7 @@ impl LanGramApp {
                             ui.add_space(40.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Сообщений по запросу не найдено")
+                                    egui::RichText::new(&s.no_messages_found)
                                         .size(13.0)
                                         .color(pal.text_muted),
                                 );
@@ -2767,18 +3309,16 @@ impl LanGramApp {
                                 .inner_margin(egui::Margin::symmetric(18.0, 12.0))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new("Здесь пока тихо")
+                                        egui::RichText::new(&s.empty_chat_title)
                                             .size(14.0)
                                             .strong()
                                             .color(pal.text),
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
-                                        egui::RichText::new(
-                                            "Напишите первое сообщение или нажмите «+» для отправки фото, GIF или видео",
-                                        )
-                                        .size(12.0)
-                                        .color(pal.text_muted),
+                                        egui::RichText::new(&s.empty_chat_subtitle)
+                                            .size(12.0)
+                                            .color(pal.text_muted),
                                     );
                                 });
                         });
@@ -2796,6 +3336,7 @@ impl LanGramApp {
         online_count: usize,
         actions: &mut UiActions,
     ) {
+        let s = i18n::tr();
         let kb_open_name = self.show_soft_kb && self.kb_target == KbTarget::Name;
 
         egui::TopBottomPanel::top("settings_header")
@@ -2808,9 +3349,9 @@ impl LanGramApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add_sized(
-                            [86.0, 34.0],
+                            [92.0, 34.0],
                             egui::Button::new(
-                                egui::RichText::new("← Назад")
+                                egui::RichText::new(&s.back_btn)
                                     .size(13.5)
                                     .strong()
                                     .color(pal.accent),
@@ -2825,7 +3366,7 @@ impl LanGramApp {
                     }
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new("Настройки")
+                        egui::RichText::new(&s.settings)
                             .size(17.0)
                             .strong()
                             .color(pal.text),
@@ -2865,7 +3406,49 @@ impl LanGramApp {
                 egui::Frame::none()
                     .inner_margin(egui::Margin::symmetric(14.0, 14.0))
                     .show(ui, |ui| {
-                        settings_card(ui, pal, "Аватарка профиля", |ui| {
+                        settings_card(ui, pal, &s.language_section, |ui| {
+                            ui.label(
+                                egui::RichText::new(&s.language_subtitle)
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for pref in LanguagePref::ALL {
+                                    let selected = self.settings.language == pref;
+                                    let bg = if selected { pal.accent } else { pal.bg_input };
+                                    let fg = if selected {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        pal.text
+                                    };
+                                    let lbl = pref.label(s);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(lbl).size(12.5).color(fg),
+                                            )
+                                            .fill(bg)
+                                            .stroke(if selected {
+                                                egui::Stroke::new(1.5_f32, pal.accent)
+                                            } else {
+                                                egui::Stroke::new(1.0_f32, pal.divider)
+                                            })
+                                            .rounding(egui::Rounding::same(8.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.set_language = Some(pref);
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
+                        settings_card(ui, pal, &s.avatar_section, |ui| {
                             let my_tex = self.avatar_textures.get(&self.net.my_id).map(|t| t.id());
                             let my_initial = first_initial(&self.settings.device_name);
                             let my_col = avatar_color(&self.net.my_id);
@@ -2887,7 +3470,7 @@ impl LanGramApp {
                                 ui.add_space(10.0);
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Отображается у вас и у собеседников в Wi-Fi")
+                                        egui::RichText::new(&s.avatar_subtitle)
                                             .size(12.0)
                                             .color(pal.text_muted),
                                     );
@@ -2896,7 +3479,7 @@ impl LanGramApp {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    egui::RichText::new("Выбрать фото")
+                                                    egui::RichText::new(&s.choose_photo_btn)
                                                         .size(12.5)
                                                         .color(egui::Color32::WHITE),
                                                 )
@@ -2912,7 +3495,7 @@ impl LanGramApp {
                                             && ui
                                                 .add(
                                                     egui::Button::new(
-                                                        egui::RichText::new("Сбросить")
+                                                        egui::RichText::new(&s.reset_btn)
                                                             .size(12.5)
                                                             .color(pal.danger),
                                                     )
@@ -2931,9 +3514,9 @@ impl LanGramApp {
 
                         ui.add_space(12.0);
 
-                        settings_card(ui, pal, "Имя устройства", |ui| {
+                        settings_card(ui, pal, &s.device_name_section, |ui| {
                             ui.label(
-                                egui::RichText::new("Это имя увидят другие участники в Wi-Fi")
+                                egui::RichText::new(&s.device_name_subtitle)
                                     .size(12.0)
                                     .color(pal.text_muted),
                             );
@@ -2956,7 +3539,7 @@ impl LanGramApp {
                                     .rect_filled(kb_rect, egui::Rounding::same(7.0), kb_bg);
                                 paint_kb_icon(ui.painter(), kb_rect.center(), kb_fg);
                                 if kb_resp
-                                    .on_hover_text("Системная клавиатура телефона")
+                                    .on_hover_text(&s.sys_kb_tooltip)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
@@ -2993,7 +3576,7 @@ impl LanGramApp {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.name_draft)
                                         .desired_width(w)
-                                        .hint_text("Например, Мой телефон"),
+                                        .hint_text(&s.device_name_hint),
                                 );
                                 if is_mobile
                                     && !kb_open_name
@@ -3009,7 +3592,7 @@ impl LanGramApp {
                                     .add_sized(
                                         [92.0, 30.0],
                                         egui::Button::new(
-                                            egui::RichText::new("Сохранить")
+                                            egui::RichText::new(&s.save_btn)
                                                 .size(12.5)
                                                 .color(egui::Color32::WHITE),
                                         )
@@ -3031,9 +3614,9 @@ impl LanGramApp {
 
                         ui.add_space(12.0);
 
-                        settings_card(ui, pal, "Оформление и цвета LANgram", |ui| {
+                        settings_card(ui, pal, &s.appearance_section, |ui| {
                             ui.label(
-                                egui::RichText::new("Тема фона")
+                                egui::RichText::new(&s.theme_label)
                                     .size(12.5)
                                     .color(pal.text_muted),
                             );
@@ -3049,7 +3632,7 @@ impl LanGramApp {
                                     };
                                     if ui
                                         .add_sized(
-                                            [92.0, 32.0],
+                                            [96.0, 32.0],
                                             egui::Button::new(
                                                 egui::RichText::new(theme.label())
                                                     .size(13.0)
@@ -3073,9 +3656,9 @@ impl LanGramApp {
 
                             ui.add_space(12.0);
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Акцентный цвет: {}",
-                                    self.settings.accent.label()
+                                egui::RichText::new(i18n::fmt1(
+                                    &s.accent_label_fmt,
+                                    self.settings.accent.label(),
                                 ))
                                 .size(12.5)
                                 .color(pal.text_muted),
@@ -3117,8 +3700,8 @@ impl LanGramApp {
                                     let sample_in = ChatMessage {
                                         msg_id: 1,
                                         sender_id: "sample".to_owned(),
-                                        sender_name: "Друг".to_owned(),
-                                        text: "Привет! Как видно?".to_owned(),
+                                        sender_name: s.preview_friend.clone(),
+                                        text: s.preview_msg_in.clone(),
                                         time: "18:45".to_owned(),
                                         outgoing: false,
                                         failed: false,
@@ -3135,7 +3718,7 @@ impl LanGramApp {
                                         msg_id: 2,
                                         sender_id: self.net.my_id.clone(),
                                         sender_name: self.settings.device_name.clone(),
-                                        text: "Отлично, цвет супер!".to_owned(),
+                                        text: s.preview_msg_out.clone(),
                                         time: "18:46".to_owned(),
                                         outgoing: true,
                                         failed: false,
@@ -3180,11 +3763,11 @@ impl LanGramApp {
 
                         ui.add_space(12.0);
 
-                        settings_card(ui, pal, "Уведомления", |ui| {
+                        settings_card(ui, pal, &s.notifications_section, |ui| {
                             if ui
                                 .checkbox(
                                     &mut self.settings.notifications_enabled,
-                                    egui::RichText::new("Включить уведомления о новых сообщениях")
+                                    egui::RichText::new(&s.notifications_enable)
                                         .size(13.5)
                                         .color(pal.text),
                                 )
@@ -3199,7 +3782,7 @@ impl LanGramApp {
                                     en,
                                     egui::Checkbox::new(
                                         &mut self.settings.notification_preview,
-                                        egui::RichText::new("Показывать текст сообщения в уведомлении")
+                                        egui::RichText::new(&s.notifications_preview)
                                             .size(13.0)
                                             .color(pal.text),
                                     ),
@@ -3209,7 +3792,11 @@ impl LanGramApp {
                                 actions.save_settings = true;
                             }
 
-                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            #[cfg(any(
+                                target_os = "linux",
+                                target_os = "android",
+                                target_os = "windows"
+                            ))]
                             {
                                 ui.add_space(4.0);
                                 if ui
@@ -3217,7 +3804,7 @@ impl LanGramApp {
                                         en,
                                         egui::Checkbox::new(
                                             &mut self.settings.os_notifications,
-                                            egui::RichText::new("Системные уведомления ОС")
+                                            egui::RichText::new(&s.notifications_os)
                                                 .size(13.0)
                                                 .color(pal.text),
                                         ),
@@ -3231,9 +3818,9 @@ impl LanGramApp {
                             ui.add_space(10.0);
                             if ui
                                 .add_sized(
-                                    [190.0, 32.0],
+                                    [200.0, 32.0],
                                     egui::Button::new(
-                                        egui::RichText::new("Проверить уведомление")
+                                        egui::RichText::new(&s.test_notification_btn)
                                             .size(12.5)
                                             .color(egui::Color32::WHITE),
                                     )
@@ -3249,16 +3836,16 @@ impl LanGramApp {
 
                         ui.add_space(12.0);
 
-                        settings_card(ui, pal, "История чатов и сеть", |ui| {
+                        settings_card(ui, pal, &s.history_net_section, |ui| {
                             ui.label(
-                                egui::RichText::new(format!("Текущая подсеть Wi-Fi: {}", net_label))
+                                egui::RichText::new(i18n::fmt1(&s.wifi_subnet_fmt, &net_label))
                                     .size(13.0)
                                     .color(pal.text),
                             );
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Сохранено сообщений в этой сети: {}",
-                                    saved_count
+                                egui::RichText::new(i18n::fmt1(
+                                    &s.saved_msgs_count_fmt,
+                                    saved_count,
                                 ))
                                 .size(12.5)
                                 .color(pal.text_muted),
@@ -3266,14 +3853,14 @@ impl LanGramApp {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("Мой адрес: {}", addr_str))
+                                    egui::RichText::new(i18n::fmt1(&s.my_address_fmt, &addr_str))
                                         .size(12.5)
                                         .color(pal.text),
                                 );
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Копировать")
+                                            egui::RichText::new(&s.action_copy)
                                                 .size(12.0)
                                                 .color(pal.accent),
                                         )
@@ -3287,16 +3874,19 @@ impl LanGramApp {
                                 }
                             });
                             ui.label(
-                                egui::RichText::new(format!("Устройств в сети: {}", online_count))
-                                    .size(12.0)
-                                    .color(pal.text_muted),
+                                egui::RichText::new(i18n::fmt1(
+                                    &s.devices_online_fmt,
+                                    online_count,
+                                ))
+                                .size(12.0)
+                                .color(pal.text_muted),
                             );
                             ui.add_space(8.0);
                             if ui
                                 .add_sized(
-                                    [220.0, 32.0],
+                                    [240.0, 32.0],
                                     egui::Button::new(
-                                        egui::RichText::new("Очистить историю этой сети")
+                                        egui::RichText::new(&s.clear_history_btn)
                                             .size(12.5)
                                             .color(egui::Color32::WHITE),
                                     )
@@ -3312,42 +3902,43 @@ impl LanGramApp {
 
                         ui.add_space(12.0);
 
-                        settings_card(ui, pal, "Обновления (GitHub)", |ui| {
+                        settings_card(ui, pal, &s.updates_section, |ui| {
                             ui.label(
-                                egui::RichText::new(format!("Текущая версия: v{}", APP_VERSION))
-                                    .size(13.0)
-                                    .color(pal.text),
+                                egui::RichText::new(i18n::fmt1(
+                                    &s.current_version_fmt,
+                                    APP_VERSION,
+                                ))
+                                .size(13.0)
+                                .color(pal.text),
                             );
                             ui.add_space(4.0);
                             match &self.update_state {
                                 UpdateState::Idle => {
                                     ui.label(
-                                        egui::RichText::new(
-                                            "Проверяет новые релизы в Cactusoid12/LANgram",
-                                        )
-                                        .size(12.0)
-                                        .color(pal.text_muted),
+                                        egui::RichText::new(&s.updates_repo_hint)
+                                            .size(12.0)
+                                            .color(pal.text_muted),
                                     );
                                 }
                                 UpdateState::Checking { .. } => {
                                     ui.label(
-                                        egui::RichText::new("Проверка обновлений...")
+                                        egui::RichText::new(&s.updates_checking)
                                             .size(12.5)
                                             .color(pal.accent),
                                     );
                                 }
                                 UpdateState::UpToDate => {
                                     ui.label(
-                                        egui::RichText::new("Установлена последняя версия")
+                                        egui::RichText::new(&s.updates_up_to_date)
                                             .size(12.5)
                                             .color(pal.online),
                                     );
                                 }
                                 UpdateState::Available { version, .. } => {
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "Доступно обновление: v{}",
-                                            version
+                                        egui::RichText::new(i18n::fmt1(
+                                            &s.updates_available_fmt,
+                                            version,
                                         ))
                                         .size(13.0)
                                         .strong()
@@ -3356,9 +3947,9 @@ impl LanGramApp {
                                 }
                                 UpdateState::Downloading { version, progress } => {
                                     let txt = if *progress > 0 {
-                                        format!("Загрузка v{}... {}%", version, progress)
+                                        i18n::fmt2(&s.downloading_pct_fmt, version, progress)
                                     } else {
-                                        format!("Загрузка v{}...", version)
+                                        i18n::fmt1(&s.downloading_fmt, version)
                                     };
                                     ui.label(
                                         egui::RichText::new(txt)
@@ -3368,7 +3959,7 @@ impl LanGramApp {
                                 }
                                 UpdateState::Error(err) => {
                                     ui.label(
-                                        egui::RichText::new(format!("Ошибка: {}", err))
+                                        egui::RichText::new(i18n::fmt1(&s.error_fmt, err))
                                             .size(12.0)
                                             .color(pal.danger),
                                     );
@@ -3384,7 +3975,7 @@ impl LanGramApp {
                                     && ui
                                         .add(
                                             egui::Button::new(
-                                                egui::RichText::new("Проверить обновления")
+                                                egui::RichText::new(&s.check_updates_btn)
                                                     .size(12.5)
                                                     .color(pal.text),
                                             )
@@ -3400,7 +3991,7 @@ impl LanGramApp {
                                     && ui
                                         .add(
                                             egui::Button::new(
-                                                egui::RichText::new("Загрузить обновление")
+                                                egui::RichText::new(&s.download_update_btn)
                                                     .size(12.5)
                                                     .color(egui::Color32::WHITE),
                                             )
@@ -3417,7 +4008,7 @@ impl LanGramApp {
 
                         ui.add_space(12.0);
 
-                        settings_card(ui, pal, "О приложении", |ui| {
+                        settings_card(ui, pal, &s.about_section, |ui| {
                             ui.label(
                                 egui::RichText::new(format!("LANgram v{}", APP_VERSION))
                                     .size(14.0)
@@ -3426,11 +4017,9 @@ impl LanGramApp {
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new(
-                                    "Локальный мессенджер в Wi-Fi сети для Linux и Android. Без серверов и без интернета.",
-                                )
-                                .size(12.5)
-                                .color(pal.text_muted),
+                                egui::RichText::new(&s.about_desc)
+                                    .size(12.5)
+                                    .color(pal.text_muted),
                             );
                             ui.add_space(6.0);
                             ui.hyperlink_to(
@@ -3536,12 +4125,13 @@ impl LanGramApp {
                             paint_divider(ui, pal.divider);
                             ui.add_space(8.0);
 
+                            let s = i18n::tr();
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Ответить")
+                                            egui::RichText::new(&s.action_reply)
                                                 .size(12.5)
                                                 .color(pal.accent),
                                         )
@@ -3555,11 +4145,11 @@ impl LanGramApp {
                                         .get(&chat_id)
                                         .and_then(|q| q.iter().find(|m| m.msg_id == *msg_id))
                                         .map(|m| m.sender_name.clone())
-                                        .unwrap_or_else(|| "Сообщение".to_owned());
+                                        .unwrap_or_else(|| s.label_message.clone());
                                     let preview = if !text.trim().is_empty() {
                                         truncate_chars(text, 56)
                                     } else {
-                                        "Медиафайл".to_owned()
+                                        s.label_media_file.clone()
                                     };
                                     actions.start_reply = Some((
                                         chat_id.clone(),
@@ -3575,7 +4165,7 @@ impl LanGramApp {
                                     && ui
                                         .add(
                                             egui::Button::new(
-                                                egui::RichText::new("Копировать")
+                                                egui::RichText::new(&s.action_copy)
                                                     .size(12.5)
                                                     .color(pal.text),
                                             )
@@ -3588,17 +4178,18 @@ impl LanGramApp {
                                     actions.close_msg_actions = true;
                                 }
                                 if *outgoing {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Изменить")
-                                                    .size(12.5)
-                                                    .color(pal.accent),
+                                    if !text.trim().is_empty()
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(&s.action_edit)
+                                                        .size(12.5)
+                                                        .color(pal.accent),
+                                                )
+                                                .fill(pal.bg_input)
+                                                .rounding(egui::Rounding::same(8.0)),
                                             )
-                                            .fill(pal.bg_input)
-                                            .rounding(egui::Rounding::same(8.0)),
-                                        )
-                                        .clicked()
+                                            .clicked()
                                     {
                                         actions.start_edit_msg =
                                             Some((chat_id.clone(), *msg_id, text.clone()));
@@ -3606,7 +4197,7 @@ impl LanGramApp {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                egui::RichText::new("Удалить")
+                                                egui::RichText::new(&s.action_delete)
                                                     .size(12.5)
                                                     .color(egui::Color32::WHITE),
                                             )
@@ -3621,7 +4212,7 @@ impl LanGramApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Закрыть")
+                                            egui::RichText::new(&s.action_close)
                                                 .size(12.5)
                                                 .color(pal.text_muted),
                                         )
@@ -3687,7 +4278,7 @@ impl LanGramApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Открыть")
+                                            egui::RichText::new(&i18n::tr().action_open)
                                                 .size(11.5)
                                                 .color(egui::Color32::WHITE),
                                         )
@@ -3715,29 +4306,27 @@ impl LanGramApp {
             self.desktop_avatar_rx = Some(rx);
             let ctx = _ctx.clone();
             std::thread::spawn(move || {
-                let output = std::process::Command::new("zenity")
-                    .args([
-                        "--file-selection",
-                        "--title=Выбрать аватарку LANgram",
-                        "--file-filter=Изображения (PNG, JPG) | *.png *.jpg *.jpeg *.PNG *.JPG *.JPEG",
-                    ])
-                    .output();
-                if let Ok(out) = output {
-                    if out.status.success() {
-                        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                        if !path_str.is_empty() {
-                            let _ = tx.send(PathBuf::from(path_str));
-                            ctx.request_repaint();
-                        }
-                    }
+                let s = i18n::tr();
+                let picked = desktop_pick_file_dialog(
+                    &s.dialog_pick_avatar,
+                    &s.dialog_filter_images,
+                    &["png", "jpg", "jpeg"],
+                );
+                if let Some(path) = picked {
+                    let _ = tx.send(path);
+                    ctx.request_repaint();
                 }
             });
         }
     }
 
-    fn start_media_picker(&mut self, _ctx: &egui::Context) {
+    fn start_media_picker(&mut self, _ctx: &egui::Context, generic_file: bool) {
         if let Some(ime) = &self.native_ime {
-            ime.pick_media();
+            if generic_file {
+                ime.pick_file();
+            } else {
+                ime.pick_media();
+            }
             return;
         }
         #[cfg(not(target_os = "android"))]
@@ -3746,23 +4335,65 @@ impl LanGramApp {
             self.desktop_media_rx = Some(rx);
             let ctx = _ctx.clone();
             std::thread::spawn(move || {
-                let output = std::process::Command::new("zenity")
-                    .args([
-                        "--file-selection",
-                        "--title=Отправить фото, GIF или видео",
-                        "--file-filter=Медиа (Фото, GIF, Видео) | *.png *.jpg *.jpeg *.gif *.mp4 *.webm *.mov *.mkv *.PNG *.JPG *.JPEG *.GIF *.MP4 *.WEBM *.MOV *.MKV",
-                    ])
-                    .output();
-                if let Ok(out) = output {
-                    if out.status.success() {
-                        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                        if !path_str.is_empty() {
-                            let _ = tx.send(PathBuf::from(path_str));
-                            ctx.request_repaint();
-                        }
-                    }
+                let s = i18n::tr();
+                let picked = if generic_file {
+                    desktop_pick_file_dialog(&s.dialog_pick_file, &s.dialog_filter_all, &[])
+                } else {
+                    desktop_pick_file_dialog(
+                        &s.dialog_pick_media,
+                        &s.dialog_filter_media,
+                        &["png", "jpg", "jpeg", "gif", "mp4", "webm", "mov", "mkv"],
+                    )
+                };
+                if let Some(path) = picked {
+                    let _ = tx.send((path, generic_file));
+                    ctx.request_repaint();
                 }
             });
+        }
+    }
+
+    fn poll_gallery(&mut self, ctx: &egui::Context) {
+        if !self.show_attach_panel {
+            return;
+        }
+        let Some(ime) = &self.native_ime else {
+            return;
+        };
+        if !self.gallery_perm_granted {
+            if ime.has_gallery_permission() {
+                self.gallery_perm_granted = true;
+                self.gallery_loading = true;
+                ime.load_android_gallery();
+                ctx.request_repaint_after(Duration::from_millis(120));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(350));
+            }
+            return;
+        }
+        if self.gallery_loading {
+            if let Some(raw) = ime.poll_android_gallery() {
+                self.gallery_loading = false;
+                let mut items = Vec::new();
+                for line in raw.lines() {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() >= 6 {
+                        items.push(GalleryItem {
+                            uri: parts[0].to_owned(),
+                            kind: parts[1].to_owned(),
+                            name: parts[2].to_owned(),
+                            _size_bytes: parts[3].parse::<u64>().unwrap_or(0),
+                            duration: parts[4].to_owned(),
+                            thumb_path: PathBuf::from(parts[5]),
+                            is_android_uri: true,
+                        });
+                    }
+                }
+                self.gallery_items = items;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
         }
     }
 
@@ -3784,9 +4415,14 @@ impl LanGramApp {
             }
         }
         if let Some(rx) = &self.desktop_media_rx {
-            if let Ok(path) = rx.try_recv() {
+            if let Ok((path, generic_file)) = rx.try_recv() {
                 self.desktop_media_rx = None;
-                match media::prepare_desktop_media(&path) {
+                let res = if generic_file {
+                    media::prepare_desktop_file(&path)
+                } else {
+                    media::prepare_desktop_media(&path)
+                };
+                match res {
                     Ok((kind, filename, bytes)) => {
                         self.send_media_attachment(kind, filename, bytes);
                     }
@@ -3819,7 +4455,7 @@ impl LanGramApp {
         let Some(local_file) = media::save_media_file(&self.data_dir, msg_id, &filename, &bytes)
         else {
             self.status_notice = Some((
-                "Не удалось сохранить медиафайл локально".to_owned(),
+                i18n::tr().err_save_media_local.clone(),
                 true,
                 Instant::now(),
             ));
@@ -3884,7 +4520,7 @@ impl LanGramApp {
         {
             if let Some(dir) = &self.data_dir {
                 let path = dir.join("media").join(&att.local_file);
-                let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+                desktop_open_path(&path);
             }
         }
     }
@@ -3922,11 +4558,12 @@ impl LanGramApp {
                                 .strong()
                                 .color(egui::Color32::WHITE),
                         );
+                        let s = i18n::tr();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("Закрыть")
+                                        egui::RichText::new(&s.action_close)
                                             .size(13.0)
                                             .color(egui::Color32::WHITE),
                                     )
@@ -3940,7 +4577,7 @@ impl LanGramApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("Открыть")
+                                        egui::RichText::new(&s.action_open)
                                             .size(13.0)
                                             .color(egui::Color32::WHITE),
                                     )
@@ -3998,7 +4635,7 @@ impl LanGramApp {
     fn apply_my_avatar_from_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         let Ok(raw) = std::fs::read(&path) else {
             self.status_notice = Some((
-                "Не удалось прочитать файл изображения".to_owned(),
+                i18n::tr().err_read_image.clone(),
                 true,
                 Instant::now(),
             ));
@@ -4006,7 +4643,7 @@ impl LanGramApp {
         };
         let Some((hash, png_bytes)) = process_avatar_bytes(&raw) else {
             self.status_notice = Some((
-                "Неподдерживаемый формат изображения (нужен PNG или JPG)".to_owned(),
+                i18n::tr().err_unsupported_image_png_jpg.clone(),
                 true,
                 Instant::now(),
             ));
@@ -4033,7 +4670,7 @@ impl LanGramApp {
             .collect();
         self.net
             .set_avatar(Some((hash, png_bytes)), online_targets);
-        self.status_notice = Some(("Аватарка обновлена".to_owned(), false, Instant::now()));
+        self.status_notice = Some((i18n::tr().avatar_updated.clone(), false, Instant::now()));
     }
 
     fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
@@ -4055,27 +4692,40 @@ impl LanGramApp {
             self.desktop_update_check_rx = Some(rx);
             let ctx = ctx.clone();
             std::thread::spawn(move || {
+                let s = i18n::tr();
                 let res = (|| -> Result<String, String> {
-                    let out = std::process::Command::new("curl")
-                        .args([
-                            "-fsSL",
-                            "--connect-timeout",
-                            "8",
-                            "--max-time",
-                            "12",
-                            "-H",
-                            "User-Agent: LANgram-Linux",
-                            "-H",
-                            "Accept: application/vnd.github+json",
-                            "https://api.github.com/repos/Cactusoid12/LANgram/releases/latest",
-                        ])
-                        .output()
-                        .map_err(|e| format!("curl: {}", e))?;
-                    if !out.status.success() {
-                        return Err("Нет доступа к GitHub".to_owned());
+                    let mut cmd = std::process::Command::new(if cfg!(target_os = "windows") {
+                        "curl.exe"
+                    } else {
+                        "curl"
+                    });
+                    cmd.args([
+                        "-fsSL",
+                        "--connect-timeout",
+                        "8",
+                        "--max-time",
+                        "12",
+                        "-H",
+                        if cfg!(target_os = "windows") {
+                            "User-Agent: LANgram-Windows"
+                        } else {
+                            "User-Agent: LANgram-Linux"
+                        },
+                        "-H",
+                        "Accept: application/vnd.github+json",
+                        "https://api.github.com/repos/Cactusoid12/LANgram/releases/latest",
+                    ]);
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
                     }
-                    let val: serde_json::Value =
-                        serde_json::from_slice(&out.stdout).map_err(|_| "Некорректный JSON".to_owned())?;
+                    let out = cmd.output().map_err(|e| format!("curl: {}", e))?;
+                    if !out.status.success() {
+                        return Err(s.err_github_unreachable.clone());
+                    }
+                    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+                        .map_err(|_| s.err_invalid_json.clone())?;
                     let tag = val
                         .get("tag_name")
                         .and_then(|v| v.as_str())
@@ -4084,8 +4734,17 @@ impl LanGramApp {
                     let mut url = String::new();
                     if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
                         for a in assets {
-                            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            if name.to_lowercase().contains("linux") {
+                            let name = a
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            let matches_platform = if cfg!(target_os = "windows") {
+                                name.contains("windows") || name.ends_with(".exe")
+                            } else {
+                                name.contains("linux")
+                            };
+                            if matches_platform {
                                 if let Some(u) =
                                     a.get("browser_download_url").and_then(|v| v.as_str())
                                 {
@@ -4116,8 +4775,7 @@ impl LanGramApp {
             return;
         };
         if download_url.is_empty() {
-            self.update_state =
-                UpdateState::Error("В релизе не найден файл для этой платформы".to_owned());
+            self.update_state = UpdateState::Error(i18n::tr().err_no_platform_asset.clone());
             return;
         }
         self.update_state = UpdateState::Downloading {
@@ -4135,26 +4793,35 @@ impl LanGramApp {
             self.desktop_update_dl_rx = Some(rx);
             let ctx = ctx.clone();
             std::thread::spawn(move || {
+                let s = i18n::tr();
                 let res = (|| -> Result<(), String> {
                     let cur_exe = std::env::current_exe()
                         .map_err(|e| format!("current_exe: {}", e))?;
-                    let tmp_path = cur_exe.with_extension("new");
-                    let out = std::process::Command::new("curl")
-                        .args([
-                            "-fL",
-                            "--connect-timeout",
-                            "10",
-                            "--max-time",
-                            "120",
-                            "-o",
-                            tmp_path.to_str().ok_or("bad path")?,
-                            &download_url,
-                        ])
-                        .output()
-                        .map_err(|e| format!("curl: {}", e))?;
+                    let tmp_path = PathBuf::from(format!("{}.new", cur_exe.display()));
+                    let mut cmd = std::process::Command::new(if cfg!(target_os = "windows") {
+                        "curl.exe"
+                    } else {
+                        "curl"
+                    });
+                    cmd.args([
+                        "-fL",
+                        "--connect-timeout",
+                        "10",
+                        "--max-time",
+                        "120",
+                        "-o",
+                        tmp_path.to_str().ok_or("bad path")?,
+                        &download_url,
+                    ]);
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    let out = cmd.output().map_err(|e| format!("curl: {}", e))?;
                     if !out.status.success() {
                         let _ = std::fs::remove_file(&tmp_path);
-                        return Err("Ошибка загрузки файла".to_owned());
+                        return Err(s.err_download_failed.clone());
                     }
                     #[cfg(unix)]
                     {
@@ -4164,8 +4831,14 @@ impl LanGramApp {
                             std::fs::Permissions::from_mode(0o755),
                         );
                     }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let old_path = PathBuf::from(format!("{}.old", cur_exe.display()));
+                        let _ = std::fs::remove_file(&old_path);
+                        let _ = std::fs::rename(&cur_exe, &old_path);
+                    }
                     std::fs::rename(&tmp_path, &cur_exe)
-                        .map_err(|e| format!("Не удалось заменить бинарник: {}", e))?;
+                        .map_err(|e| i18n::fmt1(&s.err_replace_binary_fmt, e))?;
                     let _ = std::process::Command::new(&cur_exe).spawn();
                     Ok(())
                 })();
@@ -4225,7 +4898,7 @@ impl LanGramApp {
                     if p == 101 {
                         self.update_state = UpdateState::Idle;
                         self.status_notice = Some((
-                            "Установщик обновления открыт".to_owned(),
+                            i18n::tr().installer_opened.clone(),
                             false,
                             Instant::now(),
                         ));
@@ -4267,7 +4940,7 @@ impl LanGramApp {
         self.settings.avatar_hash = None;
         self.settings.save(&self.settings_path);
         self.net.set_avatar(None, Vec::new());
-        self.status_notice = Some(("Аватарка сброшена".to_owned(), false, Instant::now()));
+        self.status_notice = Some((i18n::tr().avatar_cleared.clone(), false, Instant::now()));
     }
 }
 
@@ -4284,6 +4957,7 @@ impl eframe::App for LanGramApp {
 
         self.poll_network(ctx);
         self.poll_avatar_pick(ctx);
+        self.poll_gallery(ctx);
         self.poll_media_pick();
         self.poll_updates(ctx);
 
@@ -4422,6 +5096,16 @@ impl eframe::App for LanGramApp {
                         self.edit_draft.clear();
                     }
                 }
+                NativeImeTarget::MsgSearch => {
+                    if poll.submitted || poll.is_open {
+                        self.msg_search = poll.text;
+                    }
+                }
+                NativeImeTarget::ChatSearch => {
+                    if poll.submitted || poll.is_open {
+                        self.chat_search = poll.text;
+                    }
+                }
             }
             self.ime_open = poll.is_open && !poll.closed && !poll.submitted;
             if self.ime_open {
@@ -4542,7 +5226,11 @@ impl eframe::App for LanGramApp {
         }
         if let Some(text) = actions.copy_text {
             ctx.output_mut(|o| o.copied_text = text);
-            self.status_notice = Some(("Скопировано в буфер".to_owned(), false, Instant::now()));
+            self.status_notice = Some((
+                i18n::tr().copied_to_clipboard.clone(),
+                false,
+                Instant::now(),
+            ));
         }
         if actions.save_name {
             self.save_name();
@@ -4560,8 +5248,92 @@ impl eframe::App for LanGramApp {
         if actions.toggle_emoji_picker {
             self.show_emoji_picker = !self.show_emoji_picker;
             if self.show_emoji_picker {
+                self.show_attach_panel = false;
                 self.show_soft_kb = false;
                 self.hide_native_ime();
+            }
+        }
+        if actions.toggle_attach_panel {
+            self.show_attach_panel = !self.show_attach_panel;
+            if self.show_attach_panel {
+                self.show_emoji_picker = false;
+                self.show_soft_kb = false;
+                self.hide_native_ime();
+                self.gallery_selected.clear();
+                self.picker_file_items = media::scan_local_files(&self.data_dir);
+                if let Some(ime) = &self.native_ime {
+                    let granted = ime.has_gallery_permission();
+                    self.gallery_perm_granted = granted;
+                    if granted {
+                        self.gallery_loading = true;
+                        ime.load_android_gallery();
+                    } else if !self.gallery_perm_requested {
+                        self.gallery_perm_requested = true;
+                        ime.request_gallery_permission();
+                    }
+                } else {
+                    self.gallery_perm_granted = true;
+                    self.gallery_loading = false;
+                    self.gallery_items = media::scan_local_media(&self.data_dir)
+                        .into_iter()
+                        .map(|e| GalleryItem {
+                            uri: e.path.to_string_lossy().into_owned(),
+                            kind: e.kind,
+                            name: e.name,
+                            _size_bytes: e.size_bytes,
+                            duration: String::new(),
+                            thumb_path: e.path,
+                            is_android_uri: false,
+                        })
+                        .collect();
+                }
+            }
+        }
+        if actions.request_gallery_perm {
+            if let Some(ime) = &self.native_ime {
+                self.gallery_perm_requested = true;
+                ime.request_gallery_permission();
+            }
+        }
+        if actions.open_app_settings {
+            if let Some(ime) = &self.native_ime {
+                ime.open_app_settings();
+            }
+        }
+        if actions.send_selected_gallery {
+            let selected_indices = std::mem::take(&mut self.gallery_selected);
+            self.show_attach_panel = false;
+            if let Some(ime) = &self.native_ime {
+                let mut spec = String::new();
+                for idx in selected_indices {
+                    if let Some(item) = self.gallery_items.get(idx) {
+                        if item.is_android_uri {
+                            spec.push_str(&item.uri);
+                            spec.push('\t');
+                            spec.push_str(&item.kind);
+                            spec.push('\t');
+                            spec.push_str(&item.name);
+                            spec.push('\n');
+                        }
+                    }
+                }
+                if !spec.is_empty() {
+                    ime.send_android_gallery_items(&spec);
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+            } else {
+                for idx in selected_indices {
+                    if let Some(item) = self.gallery_items.get(idx).cloned() {
+                        match media::prepare_desktop_media(&item.thumb_path) {
+                            Ok((kind, filename, bytes)) => {
+                                self.send_media_attachment(kind, filename, bytes);
+                            }
+                            Err(e) => {
+                                self.status_notice = Some((e, true, Instant::now()));
+                            }
+                        }
+                    }
+                }
             }
         }
         if let Some(em) = actions.insert_emoji {
@@ -4582,7 +5354,29 @@ impl eframe::App for LanGramApp {
         }
         if actions.pick_media {
             self.show_emoji_picker = false;
-            self.start_media_picker(ctx);
+            self.show_attach_panel = false;
+            self.start_media_picker(ctx, false);
+        }
+        if actions.pick_file {
+            self.show_emoji_picker = false;
+            self.show_attach_panel = false;
+            self.start_media_picker(ctx, true);
+        }
+        if let Some((path, generic_file)) = actions.send_local_attachment {
+            self.show_attach_panel = false;
+            let res = if generic_file {
+                media::prepare_desktop_file(&path)
+            } else {
+                media::prepare_desktop_media(&path)
+            };
+            match res {
+                Ok((kind, filename, bytes)) => {
+                    self.send_media_attachment(kind, filename, bytes);
+                }
+                Err(e) => {
+                    self.status_notice = Some((e, true, Instant::now()));
+                }
+            }
         }
         if let Some((cid, reply)) = actions.start_reply {
             self.replying_to = Some((cid, reply));
@@ -4595,8 +5389,13 @@ impl eframe::App for LanGramApp {
         }
         if actions.toggle_msg_search {
             self.show_msg_search = !self.show_msg_search;
-            if !self.show_msg_search {
+            if self.show_msg_search {
+                self.focus_msg_search = true;
+                ctx.request_repaint();
+            } else {
                 self.msg_search.clear();
+                self.focus_msg_search = false;
+                self.hide_native_ime();
             }
         }
         if let Some(att) = actions.open_media_viewer {
@@ -4607,6 +5406,13 @@ impl eframe::App for LanGramApp {
         }
         if actions.close_media_viewer {
             self.media_viewer = None;
+        }
+        if let Some(pref) = actions.set_language {
+            self.settings.language = pref;
+            self.settings.save(&self.settings_path);
+            let sys_lang = i18n::detect_system_language();
+            i18n::set_active_language(pref.resolve(sys_lang));
+            ctx.request_repaint();
         }
         if let Some(theme) = actions.set_theme {
             self.settings.theme = theme;
@@ -4631,22 +5437,23 @@ impl eframe::App for LanGramApp {
             self.peers.retain(|_, p| p.online);
             self.history_dirty = true;
             self.status_notice =
-                Some(("История этой сети очищена".to_owned(), false, Instant::now()));
+                Some((i18n::tr().history_cleared.clone(), false, Instant::now()));
         }
         if actions.test_notification {
+            let s = i18n::tr();
             self.toast = Some(NotificationToast {
                 chat_id: self.selected_chat.clone(),
-                title: "LANgram · Проверка".to_owned(),
+                title: s.test_notify_title.clone(),
                 body: if self.settings.notification_preview {
-                    "Уведомления работают отлично!".to_owned()
+                    s.test_notify_body.clone()
                 } else {
-                    "Новое сообщение".to_owned()
+                    s.new_message.clone()
                 },
                 shown_at: Instant::now(),
             });
             if self.settings.notifications_enabled && self.settings.os_notifications {
-                let test_title = "LANgram · Проверка";
-                let test_body = "Уведомления работают отлично!";
+                let test_title = &s.test_notify_title;
+                let test_body = &s.test_notify_body;
                 if let Some(cb) = &self.os_notify_callback {
                     cb(test_title, test_body);
                 } else {
@@ -4853,7 +5660,7 @@ fn draw_onscreen_keyboard(
                     }
                     let space_w = (total_w - small_w - 36.0 - extra_w * 3.0 - submit_w - gap * 6.0)
                         .max(48.0);
-                    if key_btn(ui, "Пробел", space_w, pal.bg_input, pal.text_muted) {
+                    if key_btn(ui, &i18n::tr().kb_space, space_w, pal.bg_input, pal.text_muted) {
                         actions.kb_insert = Some(" ".to_owned());
                     }
                     let yo_shown = if shift { "Ё" } else { "ё" };
@@ -4896,13 +5703,14 @@ fn draw_onscreen_keyboard(
                     if key_btn(ui, "EN", 36.0_f32, pal.bg_hover, pal.text) {
                         actions.kb_set_page = Some(KbPage::En);
                     }
+                    let s = i18n::tr();
                     let hide_w = 60.0_f32;
                     let space_w =
                         (total_w - 72.0 - hide_w - submit_w - gap * 4.0).max(48.0);
-                    if key_btn(ui, "Пробел", space_w, pal.bg_input, pal.text_muted) {
+                    if key_btn(ui, &s.kb_space, space_w, pal.bg_input, pal.text_muted) {
                         actions.kb_insert = Some(" ".to_owned());
                     }
-                    if key_btn(ui, "Скрыть", hide_w, pal.bg_hover, pal.text_muted) {
+                    if key_btn(ui, &s.kb_hide, hide_w, pal.bg_hover, pal.text_muted) {
                         actions.hide_kb = true;
                     }
                 }
@@ -5123,8 +5931,8 @@ fn draw_message_bubble(
         }
     });
     let (media_w, media_h) = if let Some(att) = &msg.media {
-        if att.kind == "video" {
-            (max_text_w.min(220.0), 54.0_f32)
+        if att.kind == "video" || att.kind == "file" {
+            (max_text_w.min(235.0), 54.0_f32)
         } else if let Some((_, [tw, th])) = media_tex {
             let max_mw = max_text_w.min(230.0);
             let max_mh = 230.0_f32;
@@ -5156,17 +5964,18 @@ fn draw_message_bubble(
         None
     };
 
+    let s = i18n::tr();
     let meta_str = if msg.failed {
         format!("{}  !", msg.time)
     } else if msg.outgoing {
         let ticks = if msg.delivered { "✓✓" } else { "✓" };
         if msg.edited {
-            format!("изм. {} {}", msg.time, ticks)
+            i18n::fmt2(&s.edited_with_ticks_fmt, &msg.time, ticks)
         } else {
             format!("{} {}", msg.time, ticks)
         }
     } else if msg.edited {
-        format!("изм. {}", msg.time)
+        i18n::fmt1(&s.edited_fmt, &msg.time)
     } else {
         msg.time.clone()
     };
@@ -5207,7 +6016,7 @@ fn draw_message_bubble(
         .max(media_w)
         .max(time_galley.size().x);
 
-    let bubble_w = content_w + pad_x * 2.0;
+    let bubble_w = content_w + pad_x * 2.0 + 3.0;
     let bubble_h = pad_y
         + sender_h
         + reply_h
@@ -5243,10 +6052,104 @@ fn draw_message_bubble(
         -(1.0 - ease) * 12.0
     };
 
-    let bubble_rect = egui::Rect::from_min_size(
-        egui::pos2(left + offset_x, row_rect.top() + 1.0 + offset_y),
-        egui::vec2(bubble_w, bubble_h),
+    let swipe_id = ui.id().with(("msg_swipe", idx, msg.msg_id));
+    // Stored as (active, origin_pos, current_dx)
+    let (mut sw_active, mut sw_origin, mut sw_dx): (bool, egui::Pos2, f32) =
+        ui.data(|d| d.get_temp(swipe_id)).unwrap_or((false, egui::Pos2::ZERO, 0.0));
+    let mut swipe_reply_triggered = false;
+
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let snap_px = |v: f32| (v * ppp).round() / ppp;
+
+    let base_bubble_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            snap_px(left + offset_x),
+            snap_px(row_rect.top() + 1.0 + offset_y),
+        ),
+        egui::vec2(snap_px(bubble_w), snap_px(bubble_h)),
     );
+
+    // Swipe-to-Reply pointer tracking (works left or right, yields to vertical scroll)
+    let (ptr_down, ptr_pos, ptr_released) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.interact_pos(),
+            i.pointer.primary_released(),
+        )
+    });
+    if ptr_down {
+        if let Some(pos) = ptr_pos {
+            if !sw_active && base_bubble_rect.contains(pos) {
+                sw_active = true;
+                sw_origin = pos;
+            }
+            if sw_active {
+                let raw_dx = pos.x - sw_origin.x;
+                let raw_dy = pos.y - sw_origin.y;
+                if raw_dx.abs() > 10.0 && raw_dx.abs() > raw_dy.abs() * 1.25 {
+                    let sign = raw_dx.signum();
+                    let mag = (raw_dx.abs() - 8.0).max(0.0);
+                    // Soft resistance damping up to 62 px
+                    let damped = (mag * 0.72).min(62.0);
+                    sw_dx = sign * damped;
+                    ui.ctx().request_repaint();
+                } else if raw_dy.abs() > 16.0 && sw_dx.abs() < 8.0 {
+                    // Vertical scrolling — cancel swipe
+                    sw_active = false;
+                    sw_dx = 0.0;
+                }
+            }
+        }
+    } else {
+        if sw_active && ptr_released && sw_dx.abs() >= 40.0 {
+            swipe_reply_triggered = true;
+        }
+        sw_active = false;
+        if sw_dx.abs() > 0.5 {
+            sw_dx *= 0.72;
+            if sw_dx.abs() <= 0.8 {
+                sw_dx = 0.0;
+            }
+            ui.ctx().request_repaint();
+        } else {
+            sw_dx = 0.0;
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(swipe_id, (sw_active, sw_origin, sw_dx)));
+
+    let bubble_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            snap_px(left + offset_x + sw_dx),
+            snap_px(row_rect.top() + 1.0 + offset_y),
+        ),
+        egui::vec2(snap_px(bubble_w), snap_px(bubble_h)),
+    );
+
+    // Draw reply arrow indicator behind shifted bubble
+    if sw_dx.abs() > 6.0 {
+        let progress = (sw_dx.abs() / 42.0).clamp(0.0, 1.0);
+        let ready = sw_dx.abs() >= 40.0;
+        let icon_x = if sw_dx < 0.0 {
+            (bubble_rect.right() + 20.0).min(row_rect.right() - 18.0)
+        } else {
+            (bubble_rect.left() - 20.0).max(row_rect.left() + 18.0)
+        };
+        let icon_c = egui::pos2(icon_x, bubble_rect.center().y);
+        let r = 13.0 * (0.7 + 0.3 * progress);
+        let bg_col = if ready {
+            pal.accent
+        } else {
+            pal.bg_panel.gamma_multiply(progress)
+        };
+        ui.painter().circle_filled(icon_c, r, bg_col);
+        ui.painter().text(
+            icon_c,
+            egui::Align2::CENTER_CENTER,
+            "↩",
+            egui::FontId::proportional(14.0),
+            egui::Color32::WHITE.gamma_multiply(progress),
+        );
+    }
 
     if show_sender_av {
         let av_center = egui::pos2(
@@ -5356,6 +6259,45 @@ fn draw_message_bubble(
                     egui::Color32::WHITE,
                 );
             }
+        } else if att.kind == "file" {
+            // Generic file card with colored extension badge
+            let (badge_txt, badge_col) = media::file_badge(&att.filename);
+            ui.painter().rect_filled(
+                m_rect,
+                egui::Rounding::same(10.0),
+                egui::Color32::from_black_alpha(42).gamma_multiply(ease),
+            );
+            let badge_r = egui::Rect::from_min_size(
+                egui::pos2(m_rect.left() + 8.0, m_rect.top() + 10.0),
+                egui::vec2(38.0, 34.0),
+            );
+            ui.painter().rect_filled(
+                badge_r,
+                egui::Rounding::same(8.0),
+                badge_col.gamma_multiply(ease),
+            );
+            ui.painter().text(
+                badge_r.center(),
+                egui::Align2::CENTER_CENTER,
+                badge_txt,
+                egui::FontId::proportional(10.5),
+                egui::Color32::WHITE.gamma_multiply(ease),
+            );
+            ui.painter().text(
+                egui::pos2(m_rect.left() + 54.0, m_rect.top() + 16.0),
+                egui::Align2::LEFT_CENTER,
+                truncate_chars(&att.filename, 20),
+                egui::FontId::proportional(12.5),
+                pal.text.gamma_multiply(ease),
+            );
+            let sub = format!("{} · {}", media::format_size(att.size_bytes), badge_txt);
+            ui.painter().text(
+                egui::pos2(m_rect.left() + 54.0, m_rect.top() + 36.0),
+                egui::Align2::LEFT_CENTER,
+                sub,
+                egui::FontId::proportional(11.0),
+                pal.text_muted.gamma_multiply(ease),
+            );
         } else {
             // Video card or missing media placeholder
             ui.painter().rect_filled(
@@ -5382,7 +6324,11 @@ fn draw_message_bubble(
             );
             let sub = format!(
                 "{} · {}",
-                if att.kind == "video" { "Видео" } else { "Файл" },
+                if att.kind == "video" {
+                    s.media_video.as_str()
+                } else {
+                    s.media_file.as_str()
+                },
                 media::format_size(att.size_bytes)
             );
             ui.painter().text(
@@ -5417,7 +6363,11 @@ fn draw_message_bubble(
     ui.painter()
         .galley(egui::pos2(time_x, y), time_galley, meta_col.gamma_multiply(ease));
 
-    let mut event = None;
+    let mut event = if swipe_reply_triggered {
+        Some(BubbleEvent::Reply)
+    } else {
+        None
+    };
     if let (Some(att), Some(m_rect)) = (&msg.media, media_rect_opt) {
         let m_resp = ui.interact(
             m_rect,
@@ -5428,7 +6378,7 @@ fn draw_message_bubble(
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
-            if att.kind == "video" {
+            if att.kind == "video" || att.kind == "file" {
                 event = Some(BubbleEvent::OpenExternalMedia(att.clone()));
             } else {
                 event = Some(BubbleEvent::OpenMedia(att.clone()));
@@ -5441,8 +6391,35 @@ fn draw_message_bubble(
         ui.id().with(("msg", idx, msg.msg_id)),
         egui::Sense::click(),
     );
-    if event.is_none() && resp.clicked() {
-        event = Some(BubbleEvent::OpenActions);
+    // Long-press (зажатие ~380 мс) открывает меню действий (реакции, копировать, ответить, изменить)
+    let lp_id = ui.id().with(("msg_lp", idx, msg.msg_id));
+    if resp.is_pointer_button_down_on() {
+        let cur_pos = ui.input(|i| i.pointer.interact_pos());
+        let state: Option<(Instant, egui::Pos2, bool)> = ui.data(|d| d.get_temp(lp_id));
+        match (state, cur_pos) {
+            (None, Some(pos)) => {
+                ui.data_mut(|d| d.insert_temp(lp_id, (Instant::now(), pos, false)));
+                ui.ctx().request_repaint_after(Duration::from_millis(40));
+            }
+            (Some((started, origin, fired)), Some(pos)) => {
+                if !fired {
+                    if pos.distance(origin) > 12.0 {
+                        // Пользователь скроллит — отменяем зажатие
+                        ui.data_mut(|d| d.insert_temp(lp_id, (started, origin, true)));
+                    } else if started.elapsed() >= Duration::from_millis(380) {
+                        ui.data_mut(|d| d.insert_temp(lp_id, (started, origin, true)));
+                        if event.is_none() {
+                            event = Some(BubbleEvent::OpenActions);
+                        }
+                    } else {
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<(Instant, egui::Pos2, bool)>(lp_id));
     }
     resp.context_menu(|ui| {
         ui.horizontal(|ui| {
@@ -5474,28 +6451,29 @@ fn draw_message_bubble(
                 }
             }
         });
+        let s = i18n::tr();
         ui.separator();
-        if ui.button("Ответить").clicked() {
+        if ui.button(&s.action_reply).clicked() {
             event = Some(BubbleEvent::Reply);
             ui.close_menu();
         }
-        if !msg.text.is_empty() && ui.button("Копировать текст").clicked() {
+        if !msg.text.is_empty() && ui.button(&s.action_copy_text).clicked() {
             event = Some(BubbleEvent::Copy(msg.text.clone()));
             ui.close_menu();
         }
         if let Some(att) = &msg.media {
-            if ui.button("Открыть медиафайл").clicked() {
+            if ui.button(&s.action_open_media).clicked() {
                 event = Some(BubbleEvent::OpenExternalMedia(att.clone()));
                 ui.close_menu();
             }
         }
         if msg.outgoing {
-            if !msg.text.is_empty() && ui.button("Изменить").clicked() {
+            if !msg.text.is_empty() && ui.button(&s.action_edit).clicked() {
                 event = Some(BubbleEvent::Edit);
                 ui.close_menu();
             }
             if ui
-                .button(egui::RichText::new("Удалить").color(pal.danger))
+                .button(egui::RichText::new(&s.action_delete).color(pal.danger))
                 .clicked()
             {
                 event = Some(BubbleEvent::Delete);
@@ -5801,37 +6779,197 @@ fn now_hhmm() -> String {
 }
 
 fn install_system_font(ctx: &egui::Context) {
-    let candidates = [
-        "/system/fonts/Roboto-Regular.ttf",
-        "/system/fonts/NotoSans-Regular.ttf",
-        "/system/fonts/DroidSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-    ];
+    ctx.tessellation_options_mut(|o| {
+        o.round_text_to_pixels = true;
+    });
     let mut fonts = egui::FontDefinitions::default();
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("system_cyrillic".to_owned(), egui::FontData::from_owned(bytes));
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "system_cyrillic".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("system_cyrillic".to_owned());
-            break;
+    let zero_tweak = egui::FontTweak {
+        scale: 1.0,
+        y_offset_factor: 0.0,
+        y_offset: 0.0,
+        baseline_offset_factor: 0.0,
+    };
+    fonts.font_data.insert(
+        "langram_sans".to_owned(),
+        egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/Roboto-Regular.ttf"
+        ))
+        .tweak(zero_tweak),
+    );
+    fonts.font_data.insert(
+        "langram_cjk".to_owned(),
+        egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/DroidSansFallbackFull.ttf"
+        ))
+        .tweak(zero_tweak),
+    );
+    let prop = fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default();
+    prop.insert(0, "langram_sans".to_owned());
+    prop.insert(1, "langram_cjk".to_owned());
+
+    let mono = fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default();
+    mono.push("langram_sans".to_owned());
+    mono.push("langram_cjk".to_owned());
+    ctx.set_fonts(fonts);
+}
+
+#[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
+fn desktop_pick_file_dialog(title: &str, filter_label: &str, exts: &[&str]) -> Option<PathBuf> {
+    let mut cmd = std::process::Command::new("zenity");
+    cmd.arg("--file-selection");
+    cmd.arg(format!("--title={}", title));
+    if !exts.is_empty() {
+        let mut patterns = Vec::new();
+        for ext in exts {
+            patterns.push(format!("*.{}", ext));
+            patterns.push(format!("*.{}", ext.to_uppercase()));
+        }
+        cmd.arg(format!(
+            "--file-filter={} | {}",
+            filter_label,
+            patterns.join(" ")
+        ));
+    }
+    let out = cmd.output().ok()?;
+    if out.status.success() {
+        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !path_str.is_empty() {
+            return Some(PathBuf::from(path_str));
         }
     }
-    ctx.set_fonts(fonts);
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn desktop_pick_file_dialog(title: &str, filter_label: &str, exts: &[&str]) -> Option<PathBuf> {
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut core::ffi::c_void,
+        h_instance: *mut core::ffi::c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const core::ffi::c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    let mut filter_u16: Vec<u16> = Vec::new();
+    if !exts.is_empty() {
+        let pat: Vec<String> = exts.iter().map(|e| format!("*.{}", e)).collect();
+        filter_u16.extend(filter_label.encode_utf16());
+        filter_u16.push(0);
+        filter_u16.extend(pat.join(";").encode_utf16());
+        filter_u16.push(0);
+    }
+    let all_label = &i18n::tr().dialog_filter_all;
+    filter_u16.extend(all_label.encode_utf16());
+    filter_u16.push(0);
+    filter_u16.extend("*.*".encode_utf16());
+    filter_u16.push(0);
+    filter_u16.push(0);
+
+    let mut title_u16: Vec<u16> = title.encode_utf16().collect();
+    title_u16.push(0);
+
+    let mut file_buf = vec![0u16; 4096];
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: core::ptr::null_mut(),
+        h_instance: core::ptr::null_mut(),
+        lpstr_filter: filter_u16.as_ptr(),
+        lpstr_custom_filter: core::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: core::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: core::ptr::null(),
+        lpstr_title: title_u16.as_ptr(),
+        // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+        flags: 0x0008_0000 | 0x0000_1000 | 0x0000_0800 | 0x0000_0008,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: core::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: core::ptr::null(),
+        lp_template_name: core::ptr::null(),
+        pv_reserved: core::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok != 0 {
+        let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        if len > 0 {
+            if let Ok(s) = String::from_utf16(&file_buf[..len]) {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
+fn desktop_open_path(path: &std::path::Path) {
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+#[cfg(target_os = "windows")]
+fn desktop_open_path(path: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut file_u16: Vec<u16> = path.as_os_str().encode_wide().collect();
+    file_u16.push(0);
+    unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            op.as_ptr(),
+            file_u16.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            1, // SW_SHOWNORMAL
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5849,5 +6987,34 @@ fn send_os_notification(title: &str, body: &str) {
     });
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn send_os_notification(title: &str, body: &str) {
+    use std::os::windows::process::CommandExt;
+    let esc_xml = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let t = esc_xml(title);
+    let b = esc_xml(body);
+    let script = format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+         $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>'); \
+         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('LANgram').Show($toast)",
+        t, b
+    );
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .status();
+    });
+}
+
+#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 fn send_os_notification(_title: &str, _body: &str) {}

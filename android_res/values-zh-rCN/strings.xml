@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LANgram</string>
+    <string name="bg_channel_name">LANgram 后台服务</string>
+    <string name="bg_channel_desc">应用在后台时保持局域网消息通知</string>
+    <string name="bg_status_online">在线 — 等待新消息</string>
+    <string name="msg_channel_name">LANgram 消息</string>
+    <string name="msg_channel_desc">局域网新消息通知</string>
+    <string name="err_file_too_large">文件过大（最大 25 MB）</string>
+    <string name="err_prepare_media">无法准备媒体文件</string>
+    <string name="err_load_file">无法加载文件</string>
+</resources>

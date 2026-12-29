@@ -43,6 +43,7 @@ javac --release 8 \
     "$PROJECT_DIR/android_java/com/langram/app/LangramNotify.java" \
     "$PROJECT_DIR/android_java/com/langram/app/LangramBgService.java" \
     "$PROJECT_DIR/android_java/com/langram/app/LangramPickerActivity.java" \
+    "$PROJECT_DIR/android_java/com/langram/app/LangramGallery.java" \
     "$PROJECT_DIR/android_java/com/langram/app/LangramUpdater.java" \
     "$PROJECT_DIR/android_java/com/langram/app/LangramUpdateProvider.java"
 

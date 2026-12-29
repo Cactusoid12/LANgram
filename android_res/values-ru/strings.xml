@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LANgram</string>
+    <string name="bg_channel_name">Фоновая работа LANgram</string>
+    <string name="bg_channel_desc">Позволяет получать уведомления, когда приложение свёрнуто</string>
+    <string name="bg_status_online">В сети — ожидание сообщений</string>
+    <string name="msg_channel_name">Сообщения LANgram</string>
+    <string name="msg_channel_desc">Уведомления о новых сообщениях в локальной сети</string>
+    <string name="err_file_too_large">Файл слишком большой (максимум 25 МБ)</string>
+    <string name="err_prepare_media">Не удалось подготовить медиафайл</string>
+    <string name="err_load_file">Не удалось загрузить файл</string>
+</resources>

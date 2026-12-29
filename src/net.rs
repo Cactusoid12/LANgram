@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DISCOVERY_PORT: u16 = 45821;
-const MAX_MSG_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_MSG_BYTES: u64 = 40 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ReplyRef {
@@ -497,7 +497,7 @@ impl NetHandle {
                 let [a, b, c, _] = ip.octets();
                 format!("{}.{}.{}.x", a, b, c)
             }
-            None => "локальная сеть".to_owned(),
+            None => crate::i18n::tr().local_network.clone(),
         }
     }
 
@@ -807,7 +807,7 @@ impl NetHandle {
         let trimmed = raw_addr.trim().to_owned();
         let Ok(addr) = trimmed.parse::<SocketAddr>() else {
             let _ = self.tx.send(NetEvent::StatusNotice {
-                text: "Формат: IP:порт (напр. 192.168.1.42:51234)".to_owned(),
+                text: crate::i18n::tr().err_addr_format.clone(),
                 is_error: true,
             });
             self.ctx.request_repaint();
@@ -860,7 +860,7 @@ impl NetHandle {
                             avatar_hash,
                         });
                         let _ = tx.send(NetEvent::StatusNotice {
-                            text: "Участник добавлен".to_owned(),
+                            text: crate::i18n::tr().peer_added.clone(),
                             is_error: false,
                         });
                     }
@@ -870,7 +870,7 @@ impl NetHandle {
 
             if result.is_err() {
                 let _ = tx.send(NetEvent::StatusNotice {
-                    text: format!("Не удалось подключиться к {}", trimmed),
+                    text: crate::i18n::fmt1(&crate::i18n::tr().err_connect_failed_fmt, &trimmed),
                     is_error: true,
                 });
             }
@@ -1064,15 +1064,16 @@ fn handle_tcp_connection(
                 if ui_paused && os_notify_enabled.load(Ordering::Relaxed) {
                     if let Ok(guard) = bg_notify.lock() {
                         if let Some(cb) = guard.as_ref() {
+                            let s = crate::i18n::tr();
                             let title = if is_group {
-                                format!("Общий чат · {}", from_name)
+                                crate::i18n::fmt1(&s.general_chat_sender_fmt, &from_name)
                             } else {
                                 from_name.clone()
                             };
                             let body = if os_notify_preview.load(Ordering::Relaxed) {
                                 truncate_preview(&text, 56)
                             } else {
-                                "Новое сообщение".to_owned()
+                                s.new_message.clone()
                             };
                             cb(&title, &body);
                             bg_notified = true;
@@ -1114,22 +1115,24 @@ fn handle_tcp_connection(
                     if ui_paused && os_notify_enabled.load(Ordering::Relaxed) {
                         if let Ok(guard) = bg_notify.lock() {
                             if let Some(cb) = guard.as_ref() {
+                                let s = crate::i18n::tr();
                                 let title = if is_group {
-                                    format!("Общий чат · {}", from_name)
+                                    crate::i18n::fmt1(&s.general_chat_sender_fmt, &from_name)
                                 } else {
                                     from_name.clone()
                                 };
                                 let label = match kind.as_str() {
-                                    "video" => "🎬 Видео",
-                                    "gif" => "🎞 GIF",
-                                    _ => "🖼 Фото",
+                                    "video" => format!("🎬 {}", s.media_video),
+                                    "gif" => "🎞 GIF".to_owned(),
+                                    "file" => format!("📎 {}", s.media_file),
+                                    _ => format!("🖼 {}", s.media_photo_short),
                                 };
                                 let body = if os_notify_preview.load(Ordering::Relaxed)
                                     && !caption.trim().is_empty()
                                 {
                                     format!("{} {}", label, truncate_preview(&caption, 48))
                                 } else {
-                                    label.to_owned()
+                                    label
                                 };
                                 cb(&title, &body);
                                 bg_notified = true;

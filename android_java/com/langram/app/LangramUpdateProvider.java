@@ -44,7 +44,12 @@ public class LangramUpdateProvider extends ContentProvider {
             if (low.endsWith(".mkv")) return "video/x-matroska";
             if (low.endsWith(".gif")) return "image/gif";
             if (low.endsWith(".png")) return "image/png";
-            return "image/jpeg";
+            if (low.endsWith(".jpg") || low.endsWith(".jpeg")) return "image/jpeg";
+            if (low.endsWith(".apk")) return "application/vnd.android.package-archive";
+            if (low.endsWith(".pdf")) return "application/pdf";
+            if (low.endsWith(".zip")) return "application/zip";
+            if (low.endsWith(".txt") || low.endsWith(".log") || low.endsWith(".md")) return "text/plain";
+            return "*/*";
         }
         return "application/vnd.android.package-archive";
     }

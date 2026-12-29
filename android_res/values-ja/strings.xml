@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LANgram</string>
+    <string name="bg_channel_name">LANgram バックグラウンドサービス</string>
+    <string name="bg_channel_desc">アプリを最小化してもローカルネットワーク通知を受信します</string>
+    <string name="bg_status_online">オンライン — メッセージ待機中</string>
+    <string name="msg_channel_name">LANgram メッセージ</string>
+    <string name="msg_channel_desc">ローカルネットワークの新着メッセージ通知</string>
+    <string name="err_file_too_large">ファイルが大きすぎます（最大 25 MB）</string>
+    <string name="err_prepare_media">メディアファイルを準備できませんでした</string>
+    <string name="err_load_file">ファイルを読み込めませんでした</string>
+</resources>

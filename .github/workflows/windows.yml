@@ -1,0 +1,44 @@
+name: Build Windows Portable (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - '*'
+      - 'v*'
+
+jobs:
+  build-windows:
+    name: Windows x86_64 (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Strip local Android vendor patches when building desktop on CI
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "vendor/winit")) {
+            $raw = Get-Content Cargo.toml -Raw
+            $clean = $raw -replace '(?s)\[patch\.crates-io\].*', ''
+            Set-Content Cargo.toml -Value $clean -Encoding UTF8
+          }
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build portable LANgram-windows-x86_64.exe
+        run: cargo build --release --target x86_64-pc-windows-msvc --bin langram
+
+      - name: Stage release binary
+        shell: pwsh
+        run: |
+          Copy-Item "target/x86_64-pc-windows-msvc/release/langram.exe" "LANgram-windows-x86_64.exe"
+
+      - name: Upload Windows .exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LANgram-windows-x86_64
+          path: LANgram-windows-x86_64.exe

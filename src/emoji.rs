@@ -242,7 +242,7 @@ impl EmojiAtlas {
         let total_h = (cur_y - 2.0).max(line_h);
         LaidOutMessage {
             runs,
-            size: egui::vec2(max_x.max(12.0), total_h),
+            size: egui::vec2(max_x.max(12.0) + 2.0, total_h),
         }
     }
 

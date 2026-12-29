@@ -1,6 +1,6 @@
 [package]
 name = "langram"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [lib]
@@ -72,4 +72,5 @@ name = "android.permission.POST_NOTIFICATIONS"
 
 [patch.crates-io]
 egui-winit = { path = "vendor/egui-winit" }
+egui_glow = { path = "vendor/egui_glow" }
 winit = { path = "vendor/winit" }

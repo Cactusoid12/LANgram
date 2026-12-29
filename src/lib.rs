@@ -1,5 +1,6 @@
 pub mod app;
 pub mod emoji;
+pub mod i18n;
 pub mod media;
 pub mod net;
 
@@ -194,6 +195,28 @@ mod android_helpers {
         }
     }
 
+    pub fn detect_android_locale(app: &AndroidApp) -> Option<String> {
+        let cls_ref = load_app_class(app, "com.langram.app.LangramIme")?;
+        with_env_and_activity(app, |env, activity| {
+            let cls: &JClass<'_> = cls_ref.as_obj().into();
+            let obj = env
+                .call_static_method(
+                    cls,
+                    "getSystemLocale",
+                    "(Landroid/app/Activity;)Ljava/lang/String;",
+                    &[JValue::Object(activity)],
+                )
+                .ok()?
+                .l()
+                .ok()?;
+            if obj.is_null() {
+                return None;
+            }
+            let jstr = JString::from(obj);
+            env.get_string(&jstr).ok().map(Into::into)
+        })
+    }
+
     pub struct AndroidNotifier {
         app: AndroidApp,
         notify_class: Option<GlobalRef>,
@@ -244,6 +267,7 @@ mod android_helpers {
         app: AndroidApp,
         ime_class: Option<GlobalRef>,
         picker_class: Option<GlobalRef>,
+        gallery_class: Option<GlobalRef>,
         updater_class: Option<GlobalRef>,
     }
 
@@ -251,11 +275,13 @@ mod android_helpers {
         pub fn new(app: AndroidApp) -> Self {
             let ime_class = load_app_class(&app, "com.langram.app.LangramIme");
             let picker_class = load_app_class(&app, "com.langram.app.LangramPickerActivity");
+            let gallery_class = load_app_class(&app, "com.langram.app.LangramGallery");
             let updater_class = load_app_class(&app, "com.langram.app.LangramUpdater");
             Self {
                 app,
                 ime_class,
                 picker_class,
+                gallery_class,
                 updater_class,
             }
         }
@@ -383,7 +409,43 @@ mod android_helpers {
             });
         }
 
+        fn pick_file(&self) {
+            let Some(cls_ref) = &self.picker_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let _ = env.call_static_method(
+                    cls,
+                    "launchFile",
+                    "(Landroid/app/Activity;)V",
+                    &[JValue::Object(activity)],
+                );
+                Some(())
+            });
+        }
+
         fn poll_picked_media(&self) -> Option<String> {
+            // Check gallery multi-select queue first, then single picker result
+            if let Some(gcls) = &self.gallery_class {
+                let res = with_env_and_activity(&self.app, |env, _activity| {
+                    let cls: &JClass<'_> = gcls.as_obj().into();
+                    let obj = env
+                        .call_static_method(cls, "pollPreparedMedia", "()Ljava/lang/String;", &[])
+                        .ok()?
+                        .l()
+                        .ok()?;
+                    if obj.is_null() {
+                        return None;
+                    }
+                    let jstr = JString::from(obj);
+                    let s: String = env.get_string(&jstr).ok()?.into();
+                    if s.is_empty() { None } else { Some(s) }
+                });
+                if res.is_some() {
+                    return res;
+                }
+            }
             let cls_ref = self.picker_class.as_ref()?;
             with_env_and_activity(&self.app, |env, _activity| {
                 let cls: &JClass<'_> = cls_ref.as_obj().into();
@@ -399,6 +461,107 @@ mod android_helpers {
                 let s: String = env.get_string(&jstr).ok()?.into();
                 if s.is_empty() { None } else { Some(s) }
             })
+        }
+
+        fn has_gallery_permission(&self) -> bool {
+            let Some(cls_ref) = &self.gallery_class else {
+                return false;
+            };
+            with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                env.call_static_method(
+                    cls,
+                    "hasPermission",
+                    "(Landroid/app/Activity;)Z",
+                    &[JValue::Object(activity)],
+                )
+                .ok()?
+                .z()
+                .ok()
+            })
+            .unwrap_or(false)
+        }
+
+        fn request_gallery_permission(&self) {
+            let Some(cls_ref) = &self.gallery_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let _ = env.call_static_method(
+                    cls,
+                    "requestPermission",
+                    "(Landroid/app/Activity;)V",
+                    &[JValue::Object(activity)],
+                );
+                Some(())
+            });
+        }
+
+        fn open_app_settings(&self) {
+            let Some(cls_ref) = &self.gallery_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let _ = env.call_static_method(
+                    cls,
+                    "openAppSettings",
+                    "(Landroid/app/Activity;)V",
+                    &[JValue::Object(activity)],
+                );
+                Some(())
+            });
+        }
+
+        fn load_android_gallery(&self) {
+            let Some(cls_ref) = &self.gallery_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let _ = env.call_static_method(
+                    cls,
+                    "loadRecentMedia",
+                    "(Landroid/app/Activity;)V",
+                    &[JValue::Object(activity)],
+                );
+                Some(())
+            });
+        }
+
+        fn poll_android_gallery(&self) -> Option<String> {
+            let cls_ref = self.gallery_class.as_ref()?;
+            with_env_and_activity(&self.app, |env, _activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let obj = env
+                    .call_static_method(cls, "pollGalleryList", "()Ljava/lang/String;", &[])
+                    .ok()?
+                    .l()
+                    .ok()?;
+                if obj.is_null() {
+                    return None;
+                }
+                let jstr = JString::from(obj);
+                env.get_string(&jstr).ok().map(Into::into)
+            })
+        }
+
+        fn send_android_gallery_items(&self, spec_list: &str) {
+            let Some(cls_ref) = &self.gallery_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let j_spec = env.new_string(spec_list).ok()?;
+                let _ = env.call_static_method(
+                    cls,
+                    "prepareSelected",
+                    "(Landroid/app/Activity;Ljava/lang/String;)V",
+                    &[JValue::Object(activity), JValue::Object(&j_spec)],
+                );
+                Some(())
+            });
         }
 
         fn open_external_media(&self, filename: &str, mime: &str) {
@@ -540,6 +703,8 @@ mod android_helpers {
                     1 => NativeImeTarget::Name,
                     2 => NativeImeTarget::ManualAddr,
                     3 => NativeImeTarget::Edit,
+                    4 => NativeImeTarget::MsgSearch,
+                    5 => NativeImeTarget::ChatSearch,
                     _ => NativeImeTarget::Chat,
                 };
                 let getter = if submitted {
@@ -579,6 +744,9 @@ fn android_main(app: android_activity::AndroidApp) {
     // Keep Wi-Fi multicast/broadcast reception alive so phones discover each other.
     let _multicast_lock = android_helpers::acquire_multicast_lock(&app);
     android_helpers::set_soft_input_adjust_resize(&app);
+    if let Some(locale_tag) = android_helpers::detect_android_locale(&app) {
+        crate::i18n::set_android_system_locale(&locale_tag);
+    }
 
     let data_dir = app.internal_data_path().map(|p| p.to_path_buf());
     let settings_path = data_dir.as_ref().map(|p| p.join("langram_settings.json"));

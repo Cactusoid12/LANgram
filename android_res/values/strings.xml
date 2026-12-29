@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LANgram</string>
+    <string name="bg_channel_name">LANgram Background Service</string>
+    <string name="bg_channel_desc">Keeps LANgram connected on Wi-Fi when minimized</string>
+    <string name="bg_status_online">Online — waiting for messages</string>
+    <string name="msg_channel_name">LANgram Messages</string>
+    <string name="msg_channel_desc">Notifications for new messages on your local network</string>
+    <string name="err_file_too_large">File is too large (max 25 MB)</string>
+    <string name="err_prepare_media">Failed to prepare media file</string>
+    <string name="err_load_file">Failed to load file</string>
+</resources>

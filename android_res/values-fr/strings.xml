@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LANgram</string>
+    <string name="bg_channel_name">Service d\'arrière-plan LANgram</string>
+    <string name="bg_channel_desc">Permet de recevoir des notifications lorsque l\'application est réduite</string>
+    <string name="bg_status_online">En ligne — en attente de messages</string>
+    <string name="msg_channel_name">Messages LANgram</string>
+    <string name="msg_channel_desc">Notifications des nouveaux messages sur le réseau local</string>
+    <string name="err_file_too_large">Le fichier est trop volumineux (max. 25 Mo)</string>
+    <string name="err_prepare_media">Impossible de préparer le fichier multimédia</string>
+    <string name="err_load_file">Impossible de charger le fichier</string>
+</resources>

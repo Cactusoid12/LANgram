@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_DIR="${LANGRAM_DIR:-$HOME/langram}"
+PROJECT_DIR="${LANGRAM_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
 SDK_PLATFORM="platforms;android-33"
-BUILD_TOOLS="build-tools;33.0.2"
+BUILD_TOOLS="build-tools;35.0.0"
 NDK_VERSION="26.1.10909125"
 NDK_PKG="ndk;${NDK_VERSION}"
 TARGET="aarch64-linux-android"
@@ -23,36 +23,31 @@ log() {
 }
 
 err() {
-    printf '\n\033[1;31mОшибка: %s\033[0m\n' "$1" >&2
+    printf '\n\033[1;31mError: %s\033[0m\n' "$1" >&2
     exit 1
 }
 
-# 1. Проверка проекта и свободного места
+# 1. Verify project directory and available disk space
 if [[ ! -f "$PROJECT_DIR/Cargo.toml" ]]; then
-    err "Не найден $PROJECT_DIR/Cargo.toml. Сначала обновите проект LANgram (или задайте LANGRAM_DIR)."
-fi
-if ! grep -q "\[package\.metadata\.android\]" "$PROJECT_DIR/Cargo.toml"; then
-    err "В $PROJECT_DIR/Cargo.toml нет секции [package.metadata.android]. Используйте Android-версию проекта."
+    err "$PROJECT_DIR/Cargo.toml not found. Clone LANgram first or set LANGRAM_DIR."
 fi
 
 FREE_MB="$(df -Pm "$HOME" | awk 'NR==2 {print $4}')"
 if [[ "${FREE_MB:-0}" -lt 2500 ]]; then
-    err "Недостаточно свободного места в $HOME (${FREE_MB} МБ). Для Android SDK/NDK и сборки нужно 5–6 ГБ."
-elif [[ "${FREE_MB:-0}" -lt 6000 ]]; then
-    printf '\033[1;33mВнимание: свободно %s МБ — может быть впритык для SDK/NDK и сборки.\033[0m\n' "$FREE_MB"
+    err "Insufficient free disk space in $HOME (${FREE_MB} MB). At least 5-6 GB is recommended for Android SDK/NDK."
 fi
 
-# 2. Загрузка окружения Rust
+# 2. Load Rust toolchain environment
 if [[ -f "$HOME/.cargo/env" ]]; then
     # shellcheck disable=SC1091
     source "$HOME/.cargo/env"
 fi
-command -v rustup >/dev/null 2>&1 || err "Не найден rustup. Сначала установите Rust."
-command -v cargo >/dev/null 2>&1 || err "Не найден cargo. Сначала установите Rust."
+command -v rustup >/dev/null 2>&1 || err "rustup not found. Please install Rust first (https://rustup.rs)."
+command -v cargo >/dev/null 2>&1 || err "cargo not found. Please install Rust first."
 
-# 3. Системные пакеты (Java 17, curl, unzip, adb, сборщик)
+# 3. Check system packages (JDK, curl, unzip, zip, adb, C toolchain)
 NEED_APT=0
-for cmd in curl unzip javac keytool adb cc pkg-config; do
+for cmd in curl unzip zip javac keytool adb cc pkg-config; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         NEED_APT=1
         break
@@ -60,18 +55,18 @@ for cmd in curl unzip javac keytool adb cc pkg-config; do
 done
 
 if [[ "$NEED_APT" -eq 1 ]]; then
-    log "Установка системных пакетов (Java 17, curl, unzip, adb)..."
-    command -v sudo >/dev/null 2>&1 || err "Не найден sudo. Установите openjdk-17-jdk, curl, unzip, adb, build-essential, pkg-config вручную."
+    log "Installing required system packages (OpenJDK, curl, unzip, zip, adb)..."
+    command -v sudo >/dev/null 2>&1 || err "sudo not found. Install default-jdk, curl, unzip, zip, adb, build-essential, pkg-config manually."
     sudo apt-get update
-    sudo apt-get install -y openjdk-17-jdk curl unzip adb build-essential pkg-config
+    sudo apt-get install -y default-jdk curl unzip zip adb build-essential pkg-config
 else
-    log "Системные пакеты уже установлены."
+    log "System packages are already installed."
 fi
 
 JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
 export JAVA_HOME
 
-# 4. Android Command Line Tools
+# 4. Install Android Command Line Tools if missing
 export ANDROID_HOME
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
@@ -83,36 +78,36 @@ if [[ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]]; then
     ZIP_PATH="$TMP_DIR/cmdline-tools.zip"
 
     if [[ -n "$CMDLINE_ZIP" ]]; then
-        [[ -f "$CMDLINE_ZIP" ]] || err "Указанный файл CMDLINE_ZIP не найден: $CMDLINE_ZIP"
-        log "Используется локальный архив Command Line Tools: $CMDLINE_ZIP"
+        [[ -f "$CMDLINE_ZIP" ]] || err "CMDLINE_ZIP file not found: $CMDLINE_ZIP"
+        log "Using local Command Line Tools archive: $CMDLINE_ZIP"
         cp "$CMDLINE_ZIP" "$ZIP_PATH"
     else
-        log "Поиск свежей ссылки Android Command Line Tools..."
+        log "Fetching latest Android Command Line Tools URL..."
         STUDIO_HTML="$(curl -fsSL --retry 3 --connect-timeout 15 "https://developer.android.com/studio" || true)"
         DL_URL="$(printf '%s' "$STUDIO_HTML" | grep -oE 'https://dl\.google\.com/android/repository/commandlinetools-linux-[0-9]+_latest\.zip' | head -n 1 || true)"
 
         if [[ -z "$DL_URL" ]]; then
-            err "Не удалось автоматически получить ссылку с developer.android.com/studio. Скачайте 'Command line tools only -> Linux' вручную и запустите:\n  CMDLINE_ZIP=/путь/к/архиву.zip $0"
+            err "Could not auto-detect download URL. Download 'Command line tools only -> Linux' manually and run:\n  CMDLINE_ZIP=/path/to/archive.zip $0"
         fi
 
-        log "Скачивание: $DL_URL"
+        log "Downloading: $DL_URL"
         curl -fL --retry 3 --connect-timeout 15 -o "$ZIP_PATH" "$DL_URL"
     fi
 
-    log "Распаковка Android Command Line Tools..."
+    log "Extracting Android Command Line Tools..."
     unzip -q "$ZIP_PATH" -d "$TMP_DIR/extracted"
-    [[ -x "$TMP_DIR/extracted/cmdline-tools/bin/sdkmanager" ]] || err "В архиве не найден cmdline-tools/bin/sdkmanager."
+    [[ -x "$TMP_DIR/extracted/cmdline-tools/bin/sdkmanager" ]] || err "cmdline-tools/bin/sdkmanager not found in archive."
 
     mkdir -p "$ANDROID_HOME/cmdline-tools"
     rm -rf "$ANDROID_HOME/cmdline-tools/latest"
     mv "$TMP_DIR/extracted/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
     chmod +x "$ANDROID_HOME/cmdline-tools/latest/bin/"*
 else
-    log "Android Command Line Tools уже установлены."
+    log "Android Command Line Tools are already installed."
 fi
 
-# 5. Лицензии и пакеты SDK/NDK
-log "Принятие лицензий Android SDK..."
+# 5. Accept SDK licenses and install required SDK/NDK packages
+log "Accepting Android SDK licenses..."
 set +o pipefail
 yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
 set -o pipefail
@@ -120,39 +115,23 @@ set -o pipefail
 PKGS=()
 [[ -d "$ANDROID_HOME/platform-tools" ]] || PKGS+=("platform-tools")
 [[ -d "$ANDROID_HOME/platforms/android-33" ]] || PKGS+=("$SDK_PLATFORM")
-[[ -d "$ANDROID_HOME/build-tools/33.0.2" ]] || PKGS+=("$BUILD_TOOLS")
+[[ -d "$ANDROID_HOME/build-tools/35.0.0" ]] || PKGS+=("$BUILD_TOOLS")
 [[ -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]] || PKGS+=("$NDK_PKG")
 
 if [[ "${#PKGS[@]}" -gt 0 ]]; then
-    log "Установка пакетов SDK/NDK: ${PKGS[*]}"
+    log "Installing SDK/NDK packages: ${PKGS[*]}"
     sdkmanager --sdk_root="$ANDROID_HOME" "${PKGS[@]}"
 else
-    log "Нужные пакеты SDK/NDK уже установлены."
+    log "Required SDK/NDK packages are already installed."
 fi
 
 export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_VERSION"
 export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-[[ -d "$ANDROID_NDK_ROOT" ]] || err "Не найдена папка NDK: $ANDROID_NDK_ROOT"
+[[ -d "$ANDROID_NDK_ROOT" ]] || err "NDK directory not found: $ANDROID_NDK_ROOT"
 
-# 6. Сохранение переменных в ~/.bashrc (один раз)
-if [[ -f "$HOME/.bashrc" ]] && ! grep -q "# >>> LANgram Android SDK >>>" "$HOME/.bashrc"; then
-    cat <<BASHRC >> "$HOME/.bashrc"
-
-# >>> LANgram Android SDK >>>
-export ANDROID_HOME="$ANDROID_HOME"
-export ANDROID_SDK_ROOT="$ANDROID_HOME"
-export ANDROID_NDK_ROOT="$ANDROID_NDK_ROOT"
-export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-export JAVA_HOME="$JAVA_HOME"
-export PATH="\$ANDROID_HOME/cmdline-tools/latest/bin:\$ANDROID_HOME/platform-tools:\$PATH"
-# <<< LANgram Android SDK <<<
-BASHRC
-    log "Переменные ANDROID_HOME / NDK добавлены в ~/.bashrc."
-fi
-
-# 7. Debug keystore для подписи APK
-if [[ ! -f "$HOME/.android/debug.keystore" ]]; then
-    log "Создание ~/.android/debug.keystore для подписи APK..."
+# 6. Ensure debug keystore exists if no custom release keystore is configured
+if [[ ! -f "$PROJECT_DIR/.signing.env" && ! -f "$HOME/.android/debug.keystore" ]]; then
+    log "Creating ~/.android/debug.keystore for APK signing..."
     keytool -genkeypair \
         -keystore "$HOME/.android/debug.keystore" \
         -storepass android -alias androiddebugkey -keypass android \
@@ -160,32 +139,22 @@ if [[ ! -f "$HOME/.android/debug.keystore" ]]; then
         -dname "CN=Android Debug,O=Android,C=US" >/dev/null
 fi
 
-# 8. Rust target и cargo-apk
+# 7. Ensure Rust Android target is installed
 if ! rustup target list --installed | grep -qx "$TARGET"; then
-    log "Добавление Rust-цели $TARGET..."
+    log "Adding Rust target $TARGET..."
     rustup target add "$TARGET"
 else
-    log "Rust-цель $TARGET уже установлена."
+    log "Rust target $TARGET is already installed."
 fi
 
-if ! cargo apk --version >/dev/null 2>&1; then
-    log "Установка cargo-apk..."
-    cargo install cargo-apk --locked || cargo install cargo-apk
-else
-    log "cargo-apk уже установлен."
-fi
-
-# 9. Сборка APK
-log "Сборка langram.apk (первая сборка на слабом ноутбуке займёт несколько минут)..."
+# 8. Build signed APK with Java helpers & localized resources
+log "Building LANgram APK..."
 cd "$PROJECT_DIR"
-cargo apk build --release
+bash "$PROJECT_DIR/build_apk_with_ime.sh"
 
-APK_FILE="$(find "$PROJECT_DIR/target/release/apk" -maxdepth 1 -name "*.apk" 2>/dev/null | head -n 1 || true)"
-if [[ -n "$APK_FILE" ]]; then
-    log "Готово! APK собран: $APK_FILE"
+APK_FILE="$PROJECT_DIR/target/release/apk/langram.apk"
+if [[ -f "$APK_FILE" ]]; then
+    log "Done! APK built at: $APK_FILE"
     ls -lh "$APK_FILE"
-    printf '\nУстановка по USB (при включённой отладке по USB):\n  adb install -r "%s"\n' "$APK_FILE"
-    printf 'Или просто скопируйте этот .apk на телефон и откройте его.\n'
-else
-    log "Сборка завершилась. Проверьте папку $PROJECT_DIR/target/release/apk/"
+    printf '\nInstall over USB (with USB debugging enabled):\n  adb install -r "%s"\n' "$APK_FILE"
 fi

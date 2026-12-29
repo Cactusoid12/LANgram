@@ -4,7 +4,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const MAX_MEDIA_BYTES: usize = 12 * 1024 * 1024;
+pub const MAX_MEDIA_BYTES: usize = 25 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct LocalPickerEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: String,
+    pub size_bytes: u64,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct MediaAttachment {
@@ -34,13 +42,23 @@ enum CachedMedia {
 #[derive(Default)]
 pub struct MediaCache {
     items: HashMap<String, CachedMedia>,
+    thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
 }
 
 impl MediaCache {
     pub fn new() -> Self {
         Self {
             items: HashMap::new(),
+            thumbs: HashMap::new(),
         }
+    }
+
+    pub fn get_thumb(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureId> {
+        if !self.thumbs.contains_key(path) {
+            let loaded = load_thumb_texture(ctx, path);
+            self.thumbs.insert(path.to_path_buf(), loaded);
+        }
+        self.thumbs.get(path)?.as_ref().map(|t| t.id())
     }
 
     pub fn get_texture(
@@ -49,7 +67,7 @@ impl MediaCache {
         data_dir: &Option<PathBuf>,
         att: &MediaAttachment,
     ) -> Option<(egui::TextureId, [f32; 2])> {
-        if att.kind == "video" {
+        if att.kind == "video" || att.kind == "file" {
             return None;
         }
         if !self.items.contains_key(&att.local_file) {
@@ -192,13 +210,14 @@ fn decode_gif_frames(
 }
 
 pub fn prepare_desktop_media(path: &Path) -> Result<(String, String, Vec<u8>), String> {
+    let s = crate::i18n::tr();
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("media")
         .to_owned();
     let low = filename.to_lowercase();
-    let raw = std::fs::read(path).map_err(|_| "Не удалось прочитать выбранный файл".to_owned())?;
+    let raw = std::fs::read(path).map_err(|_| s.err_read_file.clone())?;
 
     let kind = if low.ends_with(".mp4")
         || low.ends_with(".webm")
@@ -214,7 +233,7 @@ pub fn prepare_desktop_media(path: &Path) -> Result<(String, String, Vec<u8>), S
 
     if kind == "image" {
         let img = image::load_from_memory(&raw)
-            .map_err(|_| "Неподдерживаемый формат изображения".to_owned())?;
+            .map_err(|_| s.err_unsupported_image.clone())?;
         let (w, h) = (img.width(), img.height());
         let resized = if w.max(h) > 1280 {
             img.resize(1280, 1280, image::imageops::FilterType::Lanczos3)
@@ -226,7 +245,7 @@ pub fn prepare_desktop_media(path: &Path) -> Result<(String, String, Vec<u8>), S
         let rgb = resized.to_rgb8();
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 85);
         enc.encode_image(&rgb)
-            .map_err(|_| "Не удалось сжать изображение".to_owned())?;
+            .map_err(|_| s.err_compress_image.clone())?;
         let out_name = if low.ends_with(".jpg") || low.ends_with(".jpeg") {
             filename
         } else {
@@ -235,9 +254,212 @@ pub fn prepare_desktop_media(path: &Path) -> Result<(String, String, Vec<u8>), S
         Ok((kind.to_owned(), out_name, out_bytes))
     } else {
         if raw.len() > MAX_MEDIA_BYTES {
-            return Err("Файл слишком большой (максимум 12 МБ)".to_owned());
+            return Err(s.err_file_too_large.clone());
         }
         Ok((kind.to_owned(), filename, raw))
+    }
+}
+
+pub fn prepare_desktop_file(path: &Path) -> Result<(String, String, Vec<u8>), String> {
+    let s = crate::i18n::tr();
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_owned();
+    let raw = std::fs::read(path).map_err(|_| s.err_read_file.clone())?;
+    if raw.len() > MAX_MEDIA_BYTES {
+        return Err(s.err_file_too_large.clone());
+    }
+    Ok(("file".to_owned(), filename, raw))
+}
+
+fn load_thumb_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return None;
+    }
+    let img = image::load_from_memory(&bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let side = w.min(h);
+    let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    let thumb = cropped.resize_exact(120, 120, image::imageops::FilterType::Triangle);
+    let rgba = thumb.to_rgba8();
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([120, 120], rgba.as_raw());
+    Some(ctx.load_texture(
+        format!("thumb_{}", path.display()),
+        color_img,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+pub fn scan_local_media(data_dir: &Option<PathBuf>) -> Vec<LocalPickerEntry> {
+    let mut dirs = Vec::new();
+    if let Some(h) = user_home_dir() {
+        for sub in [
+            "Pictures",
+            "Изображения",
+            "Images",
+            "Imágenes",
+            "Downloads",
+            "Загрузки",
+            "Descargas",
+            "Téléchargements",
+            "Videos",
+            "Видео",
+            "Vidéos",
+        ] {
+            let p = h.join(sub);
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Some(d) = data_dir {
+        let m = d.join("media");
+        if m.is_dir() {
+            dirs.push(m);
+        }
+    }
+    let mut found: Vec<(std::time::SystemTime, LocalPickerEntry)> = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let size = meta.len();
+            if size == 0 || size as usize > MAX_MEDIA_BYTES {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let low = name.to_lowercase();
+            let kind = if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") {
+                "image"
+            } else if low.ends_with(".gif") {
+                "gif"
+            } else if low.ends_with(".mp4")
+                || low.ends_with(".webm")
+                || low.ends_with(".mov")
+                || low.ends_with(".mkv")
+            {
+                "video"
+            } else {
+                continue;
+            };
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            found.push((
+                mtime,
+                LocalPickerEntry {
+                    path,
+                    name,
+                    kind: kind.to_owned(),
+                    size_bytes: size,
+                },
+            ));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().take(36).map(|(_, e)| e).collect()
+}
+
+pub fn scan_local_files(data_dir: &Option<PathBuf>) -> Vec<LocalPickerEntry> {
+    let mut dirs = Vec::new();
+    if let Some(h) = user_home_dir() {
+        for sub in [
+            "Downloads",
+            "Загрузки",
+            "Descargas",
+            "Téléchargements",
+            "Documents",
+            "Документы",
+            "Documentos",
+        ] {
+            let p = h.join(sub);
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Some(d) = data_dir {
+        let m = d.join("media");
+        if m.is_dir() {
+            dirs.push(m);
+        }
+    }
+    let mut found: Vec<(std::time::SystemTime, LocalPickerEntry)> = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let size = meta.len();
+            if size == 0 || size as usize > MAX_MEDIA_BYTES {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            found.push((
+                mtime,
+                LocalPickerEntry {
+                    path,
+                    name,
+                    kind: "file".to_owned(),
+                    size_bytes: size,
+                },
+            ));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().take(36).map(|(_, e)| e).collect()
+}
+
+pub fn file_badge(filename: &str) -> (&'static str, egui::Color32) {
+    let low = filename.to_lowercase();
+    if low.ends_with(".apk") {
+        ("APK", egui::Color32::from_rgb(67, 173, 108))
+    } else if low.ends_with(".pdf") {
+        ("PDF", egui::Color32::from_rgb(220, 78, 78))
+    } else if low.ends_with(".zip")
+        || low.ends_with(".tar")
+        || low.ends_with(".gz")
+        || low.ends_with(".7z")
+        || low.ends_with(".rar")
+    {
+        ("ZIP", egui::Color32::from_rgb(224, 148, 52))
+    } else if low.ends_with(".doc") || low.ends_with(".docx") || low.ends_with(".odt") {
+        ("DOC", egui::Color32::from_rgb(68, 138, 224))
+    } else if low.ends_with(".txt") || low.ends_with(".md") || low.ends_with(".log") {
+        ("TXT", egui::Color32::from_rgb(76, 168, 178))
+    } else if low.ends_with(".mp3") || low.ends_with(".ogg") || low.ends_with(".wav") || low.ends_with(".flac") {
+        ("AUD", egui::Color32::from_rgb(152, 104, 218))
+    } else if low.ends_with(".mp4") || low.ends_with(".webm") || low.ends_with(".mov") || low.ends_with(".mkv") {
+        ("VID", egui::Color32::from_rgb(218, 96, 142))
+    } else if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".gif") {
+        ("IMG", egui::Color32::from_rgb(82, 152, 214))
+    } else {
+        ("FILE", egui::Color32::from_rgb(112, 126, 144))
     }
 }
 
@@ -265,12 +487,13 @@ pub fn save_media_file(
 }
 
 pub fn format_size(bytes: u64) -> String {
+    let s = crate::i18n::tr();
     if bytes >= 1024 * 1024 {
-        format!("{:.1} МБ", bytes as f64 / (1024.0 * 1024.0))
+        format!("{:.1} {}", bytes as f64 / (1024.0 * 1024.0), s.unit_mb)
     } else if bytes >= 1024 {
-        format!("{} КБ", bytes / 1024)
+        format!("{} {}", bytes / 1024, s.unit_kb)
     } else {
-        format!("{} Б", bytes)
+        format!("{} {}", bytes, s.unit_b)
     }
 }
 
@@ -289,6 +512,19 @@ pub fn mime_for(kind: &str, filename: &str) -> &'static str {
             }
         }
         "gif" => "image/gif",
+        "file" => {
+            if low.ends_with(".apk") {
+                "application/vnd.android.package-archive"
+            } else if low.ends_with(".pdf") {
+                "application/pdf"
+            } else if low.ends_with(".zip") {
+                "application/zip"
+            } else if low.ends_with(".txt") || low.ends_with(".md") || low.ends_with(".log") {
+                "text/plain"
+            } else {
+                "*/*"
+            }
+        }
         _ => {
             if low.ends_with(".png") {
                 "image/png"

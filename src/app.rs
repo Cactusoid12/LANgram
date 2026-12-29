@@ -2156,9 +2156,17 @@ impl LanGramApp {
 
                 if self.show_emoji_picker {
                     ui.add_space(8.0);
+                    let screen_h = ui.ctx().screen_rect().height();
+                    let picker_h = if is_mobile {
+                        (screen_h * 0.36).clamp(240.0, 340.0)
+                    } else {
+                        240.0
+                    };
                     egui::ScrollArea::vertical()
                         .id_source("emoji_picker_scroll")
-                        .max_height(if is_mobile { 240.0 } else { 190.0 })
+                        .min_scrolled_height(picker_h)
+                        .max_height(picker_h)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);

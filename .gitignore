@@ -1,7 +1,9 @@
 /target/
 /vendor/
 *.jks
+*.jks.old
 *.keystore
+.signing.env
 *.apk
 *.idsig
 settings.json

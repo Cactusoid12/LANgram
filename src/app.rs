@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const GENERAL_CHAT_ID: &str = "__general__";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_MESSAGES_PER_CHAT: usize = 500;
 const PEER_TIMEOUT: Duration = Duration::from_secs(9);
 const TOAST_DURATION: Duration = Duration::from_millis(4500);
@@ -392,6 +393,27 @@ pub trait NativeImeBridge {
     fn poll_picked_avatar(&self) -> Option<PathBuf> {
         None
     }
+    fn bottom_inset_dp(&self) -> f32 {
+        0.0
+    }
+    fn check_update(&self) {}
+    fn poll_update_check(&self) -> Option<String> {
+        None
+    }
+    fn download_and_install_update(&self, _url: &str) {}
+    fn poll_update_progress(&self) -> Option<(i32, String)> {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+enum UpdateState {
+    Idle,
+    Checking { manual: bool },
+    UpToDate,
+    Available { version: String, download_url: String },
+    Downloading { version: String, progress: i32 },
+    Error(String),
 }
 
 fn color_to_argb(c: egui::Color32) -> u32 {
@@ -432,6 +454,9 @@ struct UiActions {
     clear_avatar: bool,
     toggle_emoji_picker: bool,
     insert_emoji: Option<String>,
+    check_update: bool,
+    install_update: bool,
+    dismiss_update_banner: bool,
 }
 
 pub struct LanGramApp {
@@ -476,6 +501,12 @@ pub struct LanGramApp {
     avatar_textures: HashMap<String, egui::TextureHandle>,
     avatar_req_at: HashMap<String, (String, Instant)>,
     desktop_avatar_rx: Option<Receiver<PathBuf>>,
+    update_state: UpdateState,
+    update_banner_dismissed: bool,
+    update_auto_started: bool,
+    started_at: Instant,
+    desktop_update_check_rx: Option<Receiver<String>>,
+    desktop_update_dl_rx: Option<Receiver<Result<(), String>>>,
 }
 
 impl LanGramApp {
@@ -631,6 +662,12 @@ impl LanGramApp {
             avatar_textures,
             avatar_req_at: HashMap::new(),
             desktop_avatar_rx: None,
+            update_state: UpdateState::Idle,
+            update_banner_dismissed: false,
+            update_auto_started: false,
+            started_at: Instant::now(),
+            desktop_update_check_rx: None,
+            desktop_update_dl_rx: None,
         };
         app.apply_visuals(&cc.egui_ctx);
         app
@@ -1360,6 +1397,10 @@ impl LanGramApp {
 
     fn handle_back_gesture(&mut self, ctx: &egui::Context, is_mobile: bool, pal: Palette, actions: &mut UiActions) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.show_emoji_picker {
+                self.show_emoji_picker = false;
+                return;
+            }
             if self.msg_action_target.is_some() {
                 self.msg_action_target = None;
                 return;
@@ -1579,6 +1620,78 @@ impl LanGramApp {
                     actions.copy_text = Some(addr_str);
                 }
             });
+
+        let show_upd_banner = !self.update_banner_dismissed
+            && matches!(
+                self.update_state,
+                UpdateState::Available { .. } | UpdateState::Downloading { .. }
+            );
+        if show_upd_banner {
+            egui::Frame::none()
+                .fill(mix(pal.bg_panel, pal.accent, 0.22))
+                .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        match &self.update_state {
+                            UpdateState::Available { version, .. } => {
+                                ui.label(
+                                    egui::RichText::new(format!("Доступна v{}", version))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("×")
+                                                        .size(14.0)
+                                                        .color(pal.text_muted),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.dismiss_update_banner = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Обновить")
+                                                        .size(12.0)
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(pal.accent)
+                                                .rounding(egui::Rounding::same(7.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            actions.install_update = true;
+                                        }
+                                    },
+                                );
+                            }
+                            UpdateState::Downloading { version, progress } => {
+                                let label = if *progress > 0 {
+                                    format!("Загрузка v{}... {}%", version, progress)
+                                } else {
+                                    format!("Загрузка v{}...", version)
+                                };
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.accent),
+                                );
+                            }
+                            _ => {}
+                        }
+                    });
+                });
+        }
 
         egui::ScrollArea::vertical()
             .id_source("chat_list_scroll")
@@ -1965,66 +2078,21 @@ impl LanGramApp {
                                 && !kb_open_chat
                                 && (resp.clicked() || resp.gained_focus())
                             {
+                                self.show_emoji_picker = false;
                                 actions.request_system_ime = Some(if is_editing_here {
                                     NativeImeTarget::Edit
                                 } else {
                                     NativeImeTarget::Chat
                                 });
                             }
+                            if !is_mobile && self.show_emoji_picker && resp.clicked() {
+                                self.show_emoji_picker = false;
+                            }
                             if self.focus_input {
                                 resp.request_focus();
                                 self.focus_input = false;
                             }
-                            if self.show_emoji_picker {
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical()
-                        .id_source("emoji_picker_scroll")
-                        .max_height(if is_mobile { 150.0 } else { 130.0 })
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                let cell = if is_mobile { 38.0 } else { 34.0 };
-                                for entry in crate::emoji::EMOJIS {
-                                    let (r, resp) = ui.allocate_exact_size(
-                                        egui::vec2(cell, cell),
-                                        egui::Sense::click(),
-                                    );
-                                    if resp.hovered() {
-                                        ui.painter().rect_filled(
-                                            r,
-                                            egui::Rounding::same(8.0),
-                                            pal.bg_hover,
-                                        );
-                                    }
-                                    if let Some(tid) =
-                                        self.emoji_atlas.texture_for_entry(ui.ctx(), entry)
-                                    {
-                                        let ir = egui::Rect::from_center_size(
-                                            r.center(),
-                                            egui::vec2(24.0, 24.0),
-                                        );
-                                        ui.painter().image(
-                                            tid,
-                                            ir,
-                                            egui::Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(1.0, 1.0),
-                                            ),
-                                            egui::Color32::WHITE,
-                                        );
-                                    }
-                                    if resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        actions.insert_emoji = Some(entry.symbol.to_owned());
-                                    }
-                                }
-                            });
-                        });
-                }
-
-                if kb_open_chat {
+                            if kb_open_chat {
                                 let t = ui.input(|i| i.time);
                                 if (t * 2.0) as u64 % 2 == 0 {
                                     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -2090,11 +2158,12 @@ impl LanGramApp {
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical()
                         .id_source("emoji_picker_scroll")
-                        .max_height(if is_mobile { 150.0 } else { 130.0 })
+                        .max_height(if is_mobile { 240.0 } else { 190.0 })
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                let cell = if is_mobile { 38.0 } else { 34.0 };
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                let cell = if is_mobile { 44.0 } else { 36.0 };
+                                let icon_sz = if is_mobile { 28.0 } else { 24.0 };
                                 for entry in crate::emoji::EMOJIS {
                                     let (r, resp) = ui.allocate_exact_size(
                                         egui::vec2(cell, cell),
@@ -2112,7 +2181,7 @@ impl LanGramApp {
                                     {
                                         let ir = egui::Rect::from_center_size(
                                             r.center(),
-                                            egui::vec2(24.0, 24.0),
+                                            egui::vec2(icon_sz, icon_sz),
                                         );
                                         ui.painter().image(
                                             tid,
@@ -2739,6 +2808,111 @@ impl LanGramApp {
                             }
                         });
 
+                        ui.add_space(12.0);
+
+                        settings_card(ui, pal, "Обновления (GitHub)", |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Текущая версия: v{}", APP_VERSION))
+                                    .size(13.0)
+                                    .color(pal.text),
+                            );
+                            ui.add_space(4.0);
+                            match &self.update_state {
+                                UpdateState::Idle => {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Проверяет новые релизы в Cactusoid12/LANgram",
+                                        )
+                                        .size(12.0)
+                                        .color(pal.text_muted),
+                                    );
+                                }
+                                UpdateState::Checking { .. } => {
+                                    ui.label(
+                                        egui::RichText::new("Проверка обновлений...")
+                                            .size(12.5)
+                                            .color(pal.accent),
+                                    );
+                                }
+                                UpdateState::UpToDate => {
+                                    ui.label(
+                                        egui::RichText::new("Установлена последняя версия")
+                                            .size(12.5)
+                                            .color(pal.online),
+                                    );
+                                }
+                                UpdateState::Available { version, .. } => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Доступно обновление: v{}",
+                                            version
+                                        ))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal.online),
+                                    );
+                                }
+                                UpdateState::Downloading { version, progress } => {
+                                    let txt = if *progress > 0 {
+                                        format!("Загрузка v{}... {}%", version, progress)
+                                    } else {
+                                        format!("Загрузка v{}...", version)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(txt)
+                                            .size(12.5)
+                                            .color(pal.accent),
+                                    );
+                                }
+                                UpdateState::Error(err) => {
+                                    ui.label(
+                                        egui::RichText::new(format!("Ошибка: {}", err))
+                                            .size(12.0)
+                                            .color(pal.danger),
+                                    );
+                                }
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let busy = matches!(
+                                    self.update_state,
+                                    UpdateState::Checking { .. } | UpdateState::Downloading { .. }
+                                );
+                                if !busy
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Проверить обновления")
+                                                    .size(12.5)
+                                                    .color(pal.text),
+                                            )
+                                            .fill(pal.bg_input)
+                                            .rounding(egui::Rounding::same(8.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    actions.check_update = true;
+                                }
+                                if matches!(self.update_state, UpdateState::Available { .. })
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Загрузить обновление")
+                                                    .size(12.5)
+                                                    .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(pal.accent)
+                                            .rounding(egui::Rounding::same(8.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    actions.install_update = true;
+                                }
+                            });
+                        });
+
                         ui.add_space(20.0);
                     });
             });
@@ -3058,6 +3232,229 @@ impl LanGramApp {
         self.status_notice = Some(("Аватарка обновлена".to_owned(), false, Instant::now()));
     }
 
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking { .. } | UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking { manual };
+        if let Some(ime) = &self.native_ime {
+            ime.check_update();
+            ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let (tx, rx) = mpsc::channel();
+            self.desktop_update_check_rx = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let res = (|| -> Result<String, String> {
+                    let out = std::process::Command::new("curl")
+                        .args([
+                            "-fsSL",
+                            "--connect-timeout",
+                            "8",
+                            "--max-time",
+                            "12",
+                            "-H",
+                            "User-Agent: LANgram-Linux",
+                            "-H",
+                            "Accept: application/vnd.github+json",
+                            "https://api.github.com/repos/Cactusoid12/LANgram/releases/latest",
+                        ])
+                        .output()
+                        .map_err(|e| format!("curl: {}", e))?;
+                    if !out.status.success() {
+                        return Err("Нет доступа к GitHub".to_owned());
+                    }
+                    let val: serde_json::Value =
+                        serde_json::from_slice(&out.stdout).map_err(|_| "Некорректный JSON".to_owned())?;
+                    let tag = val
+                        .get("tag_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let mut url = String::new();
+                    if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
+                        for a in assets {
+                            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            if name.to_lowercase().contains("linux") {
+                                if let Some(u) =
+                                    a.get("browser_download_url").and_then(|v| v.as_str())
+                                {
+                                    url = u.to_owned();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(format!("OK:{}\n{}", tag, url))
+                })();
+                let msg = match res {
+                    Ok(s) => s,
+                    Err(e) => format!("ERR:{}", e),
+                };
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context) {
+        let UpdateState::Available {
+            version,
+            download_url,
+        } = self.update_state.clone()
+        else {
+            return;
+        };
+        if download_url.is_empty() {
+            self.update_state =
+                UpdateState::Error("В релизе не найден файл для этой платформы".to_owned());
+            return;
+        }
+        self.update_state = UpdateState::Downloading {
+            version: version.clone(),
+            progress: 0,
+        };
+        if let Some(ime) = &self.native_ime {
+            ime.download_and_install_update(&download_url);
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let (tx, rx) = mpsc::channel();
+            self.desktop_update_dl_rx = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let res = (|| -> Result<(), String> {
+                    let cur_exe = std::env::current_exe()
+                        .map_err(|e| format!("current_exe: {}", e))?;
+                    let tmp_path = cur_exe.with_extension("new");
+                    let out = std::process::Command::new("curl")
+                        .args([
+                            "-fL",
+                            "--connect-timeout",
+                            "10",
+                            "--max-time",
+                            "120",
+                            "-o",
+                            tmp_path.to_str().ok_or("bad path")?,
+                            &download_url,
+                        ])
+                        .output()
+                        .map_err(|e| format!("curl: {}", e))?;
+                    if !out.status.success() {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err("Ошибка загрузки файла".to_owned());
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &tmp_path,
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                    std::fs::rename(&tmp_path, &cur_exe)
+                        .map_err(|e| format!("Не удалось заменить бинарник: {}", e))?;
+                    let _ = std::process::Command::new(&cur_exe).spawn();
+                    Ok(())
+                })();
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        if !self.update_auto_started && self.started_at.elapsed() >= Duration::from_secs(2) {
+            self.update_auto_started = true;
+            self.start_update_check(ctx, false);
+        }
+
+        if let UpdateState::Checking { manual } = self.update_state {
+            let mut raw_res: Option<String> = None;
+            if let Some(ime) = &self.native_ime {
+                raw_res = ime.poll_update_check();
+                if raw_res.is_none() {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+            } else if let Some(rx) = &self.desktop_update_check_rx {
+                if let Ok(r) = rx.try_recv() {
+                    raw_res = Some(r);
+                    self.desktop_update_check_rx = None;
+                }
+            }
+            if let Some(res) = raw_res {
+                if let Some(body) = res.strip_prefix("OK:") {
+                    let mut parts = body.splitn(2, '\n');
+                    let tag = parts.next().unwrap_or("").trim().trim_start_matches('v');
+                    let url = parts.next().unwrap_or("").trim().to_owned();
+                    if !tag.is_empty() && is_newer_version(tag, APP_VERSION) && !url.is_empty() {
+                        self.update_banner_dismissed = false;
+                        self.update_state = UpdateState::Available {
+                            version: tag.to_owned(),
+                            download_url: url,
+                        };
+                    } else if manual {
+                        self.update_state = UpdateState::UpToDate;
+                    } else {
+                        self.update_state = UpdateState::Idle;
+                    }
+                } else if manual {
+                    let err = res.strip_prefix("ERR:").unwrap_or(&res).to_owned();
+                    self.update_state = UpdateState::Error(err);
+                } else {
+                    self.update_state = UpdateState::Idle;
+                }
+            }
+        }
+
+        if let UpdateState::Downloading { ref version, .. } = self.update_state.clone() {
+            if let Some(ime) = &self.native_ime {
+                if let Some((p, err)) = ime.poll_update_progress() {
+                    if p == 101 {
+                        self.update_state = UpdateState::Idle;
+                        self.status_notice = Some((
+                            "Установщик обновления открыт".to_owned(),
+                            false,
+                            Instant::now(),
+                        ));
+                    } else if p == -2 {
+                        self.update_state = UpdateState::Error(err);
+                    } else {
+                        self.update_state = UpdateState::Downloading {
+                            version: version.clone(),
+                            progress: p,
+                        };
+                        ctx.request_repaint_after(Duration::from_millis(150));
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                }
+            } else if let Some(rx) = &self.desktop_update_dl_rx {
+                if let Ok(res) = rx.try_recv() {
+                    self.desktop_update_dl_rx = None;
+                    match res {
+                        Ok(()) => {
+                            self.save_history();
+                            self.net.shutdown();
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            self.update_state = UpdateState::Error(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn clear_my_avatar(&mut self) {
         if let Some(dir) = &self.data_dir {
             let _ = std::fs::remove_file(dir.join("my_avatar.png"));
@@ -3083,6 +3480,7 @@ impl eframe::App for LanGramApp {
 
         self.poll_network(ctx);
         self.poll_avatar_pick(ctx);
+        self.poll_updates(ctx);
 
         let total_unread: usize = self.unread.values().sum();
         if total_unread != self.last_title_unread {
@@ -3110,8 +3508,18 @@ impl eframe::App for LanGramApp {
                 .exact_height(38.0)
                 .frame(egui::Frame::none().fill(pal.bg_panel))
                 .show(ctx, |_ui| {});
+            let nav_inset = self
+                .native_ime
+                .as_ref()
+                .map(|ime| ime.bottom_inset_dp())
+                .unwrap_or(14.0);
+            let bottom_pad = if nav_inset > 0.0 {
+                nav_inset.max(18.0) + 8.0
+            } else {
+                14.0
+            };
             egui::TopBottomPanel::bottom("android_nav_bar_spacer")
-                .exact_height(14.0)
+                .exact_height(bottom_pad)
                 .frame(egui::Frame::none().fill(pal.bg_panel))
                 .show(ctx, |_ui| {});
             egui::CentralPanel::default()
@@ -3259,6 +3667,7 @@ impl eframe::App for LanGramApp {
             self.kb_page = page;
         }
         if let Some(target) = actions.request_system_ime {
+            self.show_emoji_picker = false;
             self.open_native_ime(target);
             ctx.request_repaint_after(Duration::from_millis(60));
         }
@@ -3338,6 +3747,15 @@ impl eframe::App for LanGramApp {
             } else {
                 self.draft.push_str(&em);
             }
+        }
+        if actions.check_update {
+            self.start_update_check(ctx, true);
+        }
+        if actions.install_update {
+            self.start_update_download(ctx);
+        }
+        if actions.dismiss_update_banner {
+            self.update_banner_dismissed = true;
         }
         if let Some(theme) = actions.set_theme {
             self.settings.theme = theme;
@@ -4158,6 +4576,22 @@ fn paint_avatar(
         painter.circle_filled(dot, radius * 0.30, pal.bg_panel);
         painter.circle_filled(dot, radius * 0.21, pal.online);
     }
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    fn parse(s: &str) -> (u32, u32, u32) {
+        let mut it = s
+            .trim()
+            .trim_start_matches('v')
+            .split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0));
+        (
+            it.next().unwrap_or(0),
+            it.next().unwrap_or(0),
+            it.next().unwrap_or(0),
+        )
+    }
+    parse(latest) > parse(current)
 }
 
 fn compute_avatar_hash(bytes: &[u8]) -> String {

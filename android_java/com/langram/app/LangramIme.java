@@ -40,6 +40,37 @@ public class LangramIme {
                 TypedValue.COMPLEX_UNIT_DIP, dp, ctx.getResources().getDisplayMetrics()));
     }
 
+    public static float getBottomInsetDp(Activity activity) {
+        if (activity == null) return 48.0f;
+        try {
+            float density = activity.getResources().getDisplayMetrics().density;
+            if (density <= 0.0f) density = 1.0f;
+            int insetPx = 0;
+            View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+            if (decor != null && Build.VERSION.SDK_INT >= 23) {
+                android.view.WindowInsets wi = decor.getRootWindowInsets();
+                if (wi != null) {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        insetPx = wi.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom;
+                    } else {
+                        insetPx = wi.getSystemWindowInsetBottom();
+                    }
+                }
+            }
+            if (insetPx <= 0) {
+                int resId = activity.getResources().getIdentifier(
+                        "navigation_bar_height", "dimen", "android");
+                if (resId > 0) {
+                    insetPx = activity.getResources().getDimensionPixelSize(resId);
+                }
+            }
+            float dpVal = insetPx / density;
+            return Math.max(dpVal, 16.0f);
+        } catch (Throwable ignored) {
+            return 48.0f;
+        }
+    }
+
     public static void show(
             final Activity activity,
             final String initialText,

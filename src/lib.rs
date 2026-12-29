@@ -243,16 +243,19 @@ mod android_helpers {
         app: AndroidApp,
         ime_class: Option<GlobalRef>,
         picker_class: Option<GlobalRef>,
+        updater_class: Option<GlobalRef>,
     }
 
     impl AndroidNativeIme {
         pub fn new(app: AndroidApp) -> Self {
             let ime_class = load_app_class(&app, "com.langram.app.LangramIme");
             let picker_class = load_app_class(&app, "com.langram.app.LangramPickerActivity");
+            let updater_class = load_app_class(&app, "com.langram.app.LangramUpdater");
             Self {
                 app,
                 ime_class,
                 picker_class,
+                updater_class,
             }
         }
     }
@@ -360,6 +363,99 @@ mod android_helpers {
                 } else {
                     Some(std::path::PathBuf::from(s))
                 }
+            })
+        }
+
+        fn bottom_inset_dp(&self) -> f32 {
+            let Some(cls_ref) = &self.ime_class else {
+                return 48.0;
+            };
+            with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                env.call_static_method(
+                    cls,
+                    "getBottomInsetDp",
+                    "(Landroid/app/Activity;)F",
+                    &[JValue::Object(activity)],
+                )
+                .ok()?
+                .f()
+                .ok()
+            })
+            .unwrap_or(48.0)
+        }
+
+        fn check_update(&self) {
+            let Some(cls_ref) = &self.updater_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, _activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let _ = env.call_static_method(cls, "checkLatest", "()V", &[]);
+                Some(())
+            });
+        }
+
+        fn poll_update_check(&self) -> Option<String> {
+            let cls_ref = self.updater_class.as_ref()?;
+            with_env_and_activity(&self.app, |env, _activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let obj = env
+                    .call_static_method(cls, "pollCheckResult", "()Ljava/lang/String;", &[])
+                    .ok()?
+                    .l()
+                    .ok()?;
+                if obj.is_null() {
+                    return None;
+                }
+                let jstr = JString::from(obj);
+                env.get_string(&jstr).ok().map(Into::into)
+            })
+        }
+
+        fn download_and_install_update(&self, url: &str) {
+            let Some(cls_ref) = &self.updater_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let j_url = env.new_string(url).ok()?;
+                let _ = env.call_static_method(
+                    cls,
+                    "downloadAndInstall",
+                    "(Landroid/app/Activity;Ljava/lang/String;)V",
+                    &[JValue::Object(activity), JValue::Object(&j_url)],
+                );
+                Some(())
+            });
+        }
+
+        fn poll_update_progress(&self) -> Option<(i32, String)> {
+            let cls_ref = self.updater_class.as_ref()?;
+            with_env_and_activity(&self.app, |env, _activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let p = env
+                    .call_static_method(cls, "pollDownloadProgress", "()I", &[])
+                    .ok()?
+                    .i()
+                    .ok()?;
+                if p == -1 {
+                    return None;
+                }
+                let err = if p == -2 {
+                    env.call_static_method(cls, "getDownloadError", "()Ljava/lang/String;", &[])
+                        .ok()
+                        .and_then(|v| v.l().ok())
+                        .filter(|o| !o.is_null())
+                        .and_then(|o| {
+                            let js = JString::from(o);
+                            env.get_string(&js).ok().map(Into::into)
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                Some((p, err))
             })
         }
 

@@ -12,7 +12,13 @@ else
     BUILD_TOOLS="$ANDROID_HOME/build-tools/33.0.2"
 fi
 ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
-KEYSTORE="${HOME}/.android/debug.keystore"
+if [[ -f "$PROJECT_DIR/.signing.env" ]]; then
+    # shellcheck disable=SC1091
+    source "$PROJECT_DIR/.signing.env"
+fi
+KEYSTORE="${LANGRAM_KEYSTORE:-${HOME}/.android/debug.keystore}"
+KEY_ALIAS="${LANGRAM_KEY_ALIAS:-androiddebugkey}"
+KEY_PASS="${LANGRAM_KEY_PASS:-android}"
 OUT_DIR="$PROJECT_DIR/target/release/apk"
 WORK_DIR="$PROJECT_DIR/target/android_ime_build"
 
@@ -36,7 +42,9 @@ javac --release 8 \
     "$PROJECT_DIR/android_java/com/langram/app/LangramIme.java" \
     "$PROJECT_DIR/android_java/com/langram/app/LangramNotify.java" \
     "$PROJECT_DIR/android_java/com/langram/app/LangramBgService.java" \
-    "$PROJECT_DIR/android_java/com/langram/app/LangramPickerActivity.java"
+    "$PROJECT_DIR/android_java/com/langram/app/LangramPickerActivity.java" \
+    "$PROJECT_DIR/android_java/com/langram/app/LangramUpdater.java" \
+    "$PROJECT_DIR/android_java/com/langram/app/LangramUpdateProvider.java"
 
 "$BUILD_TOOLS/d8" \
     --min-api 24 \
@@ -62,9 +70,9 @@ echo "==> 5. Aligning & signing APK..."
 "$BUILD_TOOLS/zipalign" -f 4 "$WORK_DIR/unsigned.apk" "$OUT_DIR/langram-unaligned.apk"
 "$BUILD_TOOLS/apksigner" sign \
     --ks "$KEYSTORE" \
-    --ks-pass pass:android \
-    --key-pass pass:android \
-    --ks-key-alias androiddebugkey \
+    --ks-pass "pass:$KEY_PASS" \
+    --key-pass "pass:$KEY_PASS" \
+    --ks-key-alias "$KEY_ALIAS" \
     --out "$OUT_DIR/langram.apk" \
     "$OUT_DIR/langram-unaligned.apk"
 

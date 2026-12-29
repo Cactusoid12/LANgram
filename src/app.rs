@@ -1,12 +1,15 @@
 use crate::emoji::EmojiAtlas;
-use crate::net::{self, NetEvent, NetHandle};
+use crate::media::{self, MediaAttachment, MediaCache};
+use crate::net::{self, NetEvent, NetHandle, ReplyRef};
 use chrono::Local;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+#[cfg(not(target_os = "android"))]
+use std::sync::mpsc;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const GENERAL_CHAT_ID: &str = "__general__";
@@ -178,9 +181,15 @@ struct SavedMessage {
     #[serde(default)]
     failed: bool,
     #[serde(default)]
+    delivered: bool,
+    #[serde(default)]
     edited: bool,
     #[serde(default)]
     reactions: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    reply_to: Option<ReplyRef>,
+    #[serde(default)]
+    media: Option<MediaAttachment>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -341,8 +350,11 @@ struct ChatMessage {
     time: String,
     outgoing: bool,
     failed: bool,
+    delivered: bool,
     edited: bool,
     reactions: HashMap<String, Vec<String>>,
+    reply_to: Option<ReplyRef>,
+    media: Option<MediaAttachment>,
     created_at: Instant,
 }
 
@@ -393,6 +405,11 @@ pub trait NativeImeBridge {
     fn poll_picked_avatar(&self) -> Option<PathBuf> {
         None
     }
+    fn pick_media(&self) {}
+    fn poll_picked_media(&self) -> Option<String> {
+        None
+    }
+    fn open_external_media(&self, _filename: &str, _mime: &str) {}
     fn bottom_inset_dp(&self) -> f32 {
         0.0
     }
@@ -457,6 +474,13 @@ struct UiActions {
     check_update: bool,
     install_update: bool,
     dismiss_update_banner: bool,
+    pick_media: bool,
+    start_reply: Option<(String, ReplyRef)>,
+    cancel_reply: bool,
+    toggle_msg_search: bool,
+    open_media_viewer: Option<MediaAttachment>,
+    open_external_media: Option<MediaAttachment>,
+    close_media_viewer: bool,
 }
 
 pub struct LanGramApp {
@@ -474,6 +498,11 @@ pub struct LanGramApp {
     last_is_mobile: bool,
     selected_chat: String,
     draft: String,
+    drafts: HashMap<String, String>,
+    replying_to: Option<(String, ReplyRef)>,
+    chat_search: String,
+    show_msg_search: bool,
+    msg_search: String,
     editing_msg: Option<(String, u64)>,
     edit_draft: String,
     msg_action_target: Option<(String, u64, String, bool)>,
@@ -507,6 +536,9 @@ pub struct LanGramApp {
     started_at: Instant,
     desktop_update_check_rx: Option<Receiver<String>>,
     desktop_update_dl_rx: Option<Receiver<Result<(), String>>>,
+    media_cache: MediaCache,
+    media_viewer: Option<MediaAttachment>,
+    desktop_media_rx: Option<Receiver<PathBuf>>,
 }
 
 impl LanGramApp {
@@ -578,8 +610,11 @@ impl LanGramApp {
                     time: m.time,
                     outgoing: m.outgoing,
                     failed: m.failed,
+                    delivered: m.delivered,
                     edited: m.edited,
                     reactions: m.reactions,
+                    reply_to: m.reply_to,
+                    media: m.media,
                     created_at: old_instant,
                 });
                 while dq.len() > MAX_MESSAGES_PER_CHAT {
@@ -635,6 +670,11 @@ impl LanGramApp {
             last_is_mobile: false,
             selected_chat: GENERAL_CHAT_ID.to_owned(),
             draft: String::new(),
+            drafts: HashMap::new(),
+            replying_to: None,
+            chat_search: String::new(),
+            show_msg_search: false,
+            msg_search: String::new(),
             editing_msg: None,
             edit_draft: String::new(),
             msg_action_target: None,
@@ -668,6 +708,9 @@ impl LanGramApp {
             started_at: Instant::now(),
             desktop_update_check_rx: None,
             desktop_update_dl_rx: None,
+            media_cache: MediaCache::new(),
+            media_viewer: None,
+            desktop_media_rx: None,
         };
         app.apply_visuals(&cc.egui_ctx);
         app
@@ -698,8 +741,11 @@ impl LanGramApp {
                         time: m.time.clone(),
                         outgoing: m.outgoing,
                         failed: m.failed,
+                        delivered: m.delivered,
                         edited: m.edited,
                         reactions: m.reactions.clone(),
+                        reply_to: m.reply_to.clone(),
+                        media: m.media.clone(),
                     })
                     .collect();
                 (chat_id.clone(), vec)
@@ -1046,6 +1092,7 @@ impl LanGramApp {
                     from_port,
                     is_group,
                     text,
+                    reply_to,
                     bg_notified,
                 } => {
                     let effective_port = if from_port != 0 {
@@ -1095,8 +1142,11 @@ impl LanGramApp {
                             time: now_hhmm(),
                             outgoing: false,
                             failed: false,
+                            delivered: true,
                             edited: false,
                             reactions: HashMap::new(),
+                            reply_to,
+                            media: None,
                             created_at: Instant::now(),
                         },
                         !viewing_this,
@@ -1109,6 +1159,107 @@ impl LanGramApp {
                             from_name
                         };
                         self.trigger_notification(ctx, chat_id, title, &text, bg_notified);
+                    }
+                }
+                NetEvent::MediaReceived {
+                    msg_id,
+                    from_id,
+                    from_name,
+                    from_ip,
+                    from_port,
+                    is_group,
+                    kind,
+                    filename,
+                    caption,
+                    bytes,
+                    reply_to,
+                    bg_notified,
+                } => {
+                    let effective_port = if from_port != 0 {
+                        from_port
+                    } else {
+                        net::DISCOVERY_PORT
+                    };
+                    let existed = self.peers.contains_key(&from_id);
+                    let entry = self.peers.entry(from_id.clone()).or_insert(Peer {
+                        id: from_id.clone(),
+                        name: from_name.clone(),
+                        addr: SocketAddr::new(from_ip, effective_port),
+                        last_seen: Instant::now(),
+                        online: true,
+                        avatar_hash: None,
+                    });
+                    if !existed || entry.name != from_name {
+                        entry.name = from_name.clone();
+                        self.history_dirty = true;
+                    }
+                    entry.last_seen = Instant::now();
+                    entry.online = true;
+
+                    let size_bytes = bytes.len() as u64;
+                    let local_file =
+                        media::save_media_file(&self.data_dir, msg_id, &filename, &bytes);
+                    let attachment = local_file.map(|lf| MediaAttachment {
+                        kind: kind.clone(),
+                        filename: filename.clone(),
+                        local_file: lf,
+                        size_bytes,
+                    });
+
+                    let chat_id = if is_group {
+                        GENERAL_CHAT_ID.to_owned()
+                    } else {
+                        from_id.clone()
+                    };
+                    let viewing_this = !self.show_settings
+                        && self.selected_chat == chat_id
+                        && (!self.last_is_mobile || self.mobile_in_chat);
+
+                    self.push_message(
+                        &chat_id,
+                        ChatMessage {
+                            msg_id,
+                            sender_id: from_id,
+                            sender_name: from_name.clone(),
+                            text: caption.clone(),
+                            time: now_hhmm(),
+                            outgoing: false,
+                            failed: false,
+                            delivered: true,
+                            edited: false,
+                            reactions: HashMap::new(),
+                            reply_to,
+                            media: attachment,
+                            created_at: Instant::now(),
+                        },
+                        !viewing_this,
+                    );
+
+                    if !viewing_this || !window_focused {
+                        let title = if is_group {
+                            format!("Общий чат · {}", from_name)
+                        } else {
+                            from_name
+                        };
+                        let preview = if !caption.trim().is_empty() {
+                            caption
+                        } else {
+                            match kind.as_str() {
+                                "video" => format!("Видео: {}", filename),
+                                "gif" => "GIF-анимация".to_owned(),
+                                _ => "Фотография".to_owned(),
+                            }
+                        };
+                        self.trigger_notification(ctx, chat_id, title, &preview, bg_notified);
+                    }
+                }
+                NetEvent::MessageDelivered { chat_id, msg_id } => {
+                    if let Some(list) = self.messages.get_mut(&chat_id) {
+                        if let Some(m) = list.iter_mut().rev().find(|m| m.msg_id == msg_id) {
+                            m.delivered = true;
+                            m.failed = false;
+                            self.history_dirty = true;
+                        }
                     }
                 }
                 NetEvent::SendFailed { chat_id, msg_id } => {
@@ -1137,8 +1288,11 @@ impl LanGramApp {
                                 time: item.time,
                                 outgoing,
                                 failed: false,
+                                delivered: true,
                                 edited: item.edited,
                                 reactions: item.reactions,
+                                reply_to: None,
+                                media: None,
                                 created_at: Instant::now()
                                     .checked_sub(Duration::from_secs(10))
                                     .unwrap_or_else(Instant::now),
@@ -1345,6 +1499,16 @@ impl LanGramApp {
         let msg_id = self.net.next_msg_id();
         let failed = !is_group && targets.is_empty();
 
+        let reply_to = self
+            .replying_to
+            .as_ref()
+            .filter(|(cid, _)| cid == &chat_id)
+            .map(|(_, r)| r.clone());
+        if reply_to.is_some() {
+            self.replying_to = None;
+        }
+        self.drafts.remove(&chat_id);
+
         self.push_message(
             &chat_id,
             ChatMessage {
@@ -1355,15 +1519,19 @@ impl LanGramApp {
                 time: now_hhmm(),
                 outgoing: true,
                 failed,
+                delivered: false,
                 edited: false,
                 reactions: HashMap::new(),
+                reply_to: reply_to.clone(),
+                media: None,
                 created_at: Instant::now(),
             },
             false,
         );
 
         if !targets.is_empty() {
-            self.net.send_chat(chat_id, msg_id, targets, is_group, text);
+            self.net
+                .send_chat(chat_id, msg_id, targets, is_group, text, reply_to);
         }
         if !is_mobile {
             self.focus_input = true;
@@ -1397,6 +1565,15 @@ impl LanGramApp {
 
     fn handle_back_gesture(&mut self, ctx: &egui::Context, is_mobile: bool, pal: Palette, actions: &mut UiActions) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.media_viewer.is_some() {
+                self.media_viewer = None;
+                return;
+            }
+            if self.show_msg_search {
+                self.show_msg_search = false;
+                self.msg_search.clear();
+                return;
+            }
             if self.show_emoji_picker {
                 self.show_emoji_picker = false;
                 return;
@@ -1693,66 +1870,161 @@ impl LanGramApp {
                 });
         }
 
+        egui::Frame::none()
+            .fill(pal.bg_panel)
+            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                egui::Frame::none()
+                    .fill(pal.bg_input)
+                    .rounding(egui::Rounding::same(10.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width()
+                                - if self.chat_search.is_empty() { 4.0 } else { 24.0 })
+                                .max(60.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.chat_search)
+                                    .frame(false)
+                                    .desired_width(w)
+                                    .hint_text(
+                                        egui::RichText::new("Поиск чатов...")
+                                            .size(12.5)
+                                            .color(pal.text_muted),
+                                    ),
+                            );
+                            if !self.chat_search.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("×")
+                                                .size(14.0)
+                                                .color(pal.text_muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                            {
+                                self.chat_search.clear();
+                            }
+                        });
+                    });
+            });
+
+        let query = self.chat_search.trim().to_lowercase();
+
         egui::ScrollArea::vertical()
             .id_source("chat_list_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let gen_last = self.messages.get(GENERAL_CHAT_ID).and_then(|q| q.back());
-                let gen_preview = gen_last
-                    .map(|m| truncate_chars(&format!("{}: {}", m.sender_name, m.text), 28))
-                    .unwrap_or_else(|| format!("В сети: {}", online_count));
+                let gen_draft = self
+                    .drafts
+                    .get(GENERAL_CHAT_ID)
+                    .filter(|d| !d.trim().is_empty());
+                let gen_preview = if let Some(d) = gen_draft {
+                    format!("Черновик: {}", truncate_chars(d, 20))
+                } else {
+                    gen_last
+                        .map(|m| {
+                            let body = if !m.text.is_empty() {
+                                m.text.clone()
+                            } else if let Some(att) = &m.media {
+                                match att.kind.as_str() {
+                                    "video" => "Видео".to_owned(),
+                                    "gif" => "GIF".to_owned(),
+                                    _ => "Фото".to_owned(),
+                                }
+                            } else {
+                                String::new()
+                            };
+                            truncate_chars(&format!("{}: {}", m.sender_name, body), 28)
+                        })
+                        .unwrap_or_else(|| format!("В сети: {}", online_count))
+                };
                 let gen_time = gen_last.map(|m| m.time.as_str()).unwrap_or("");
                 let gen_unread = self.unread.get(GENERAL_CHAT_ID).copied().unwrap_or(0);
                 let gen_selected = !is_mobile
                     && !self.show_settings
                     && self.selected_chat == GENERAL_CHAT_ID;
 
-                if draw_chat_row(
-                    ui,
-                    pal,
-                    is_mobile,
-                    "Общий чат (Wi-Fi)",
-                    &gen_preview,
-                    gen_time,
-                    "#",
-                    pal.accent,
-                    online_count > 0,
-                    gen_selected,
-                    gen_unread,
-                    None,
-                ) {
-                    actions.select_chat = Some(GENERAL_CHAT_ID.to_owned());
+                let mut shown_any = false;
+                if query.is_empty() || "общий чат (wi-fi)".contains(&query) {
+                    shown_any = true;
+                    if draw_chat_row(
+                        ui,
+                        pal,
+                        is_mobile,
+                        "Общий чат (Wi-Fi)",
+                        &gen_preview,
+                        gen_time,
+                        "#",
+                        pal.accent,
+                        online_count > 0,
+                        gen_selected,
+                        gen_unread,
+                        None,
+                    ) {
+                        actions.select_chat = Some(GENERAL_CHAT_ID.to_owned());
+                    }
                 }
 
                 if sorted_peers.is_empty() {
-                    ui.add_space(20.0);
+                    ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
                             egui::RichText::new("Поиск устройств в Wi-Fi...")
-                                .size(13.0)
+                                .size(13.5)
+                                .strong()
                                 .color(pal.text_muted),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(
                                 "Откройте LANgram на втором\nустройстве в той же сети",
                             )
-                            .size(11.5)
+                            .size(12.0)
                             .color(pal.text_muted),
                         );
                     });
                 } else {
                     for (peer_id, peer_name, online) in sorted_peers {
+                        if !query.is_empty() && !peer_name.to_lowercase().contains(&query) {
+                            continue;
+                        }
+                        shown_any = true;
                         let last = self.messages.get(peer_id).and_then(|q| q.back());
-                        let preview = last
-                            .map(|m| truncate_chars(&m.text, 28))
+                        let peer_draft = self
+                            .drafts
+                            .get(peer_id)
+                            .filter(|d| !d.trim().is_empty());
+                        let preview = if let Some(d) = peer_draft {
+                            format!("Черновик: {}", truncate_chars(d, 20))
+                        } else {
+                            last.map(|m| {
+                                if !m.text.is_empty() {
+                                    truncate_chars(&m.text, 28)
+                                } else if let Some(att) = &m.media {
+                                    match att.kind.as_str() {
+                                        "video" => format!(
+                                            "Видео: {}",
+                                            truncate_chars(&att.filename, 18)
+                                        ),
+                                        "gif" => "GIF-анимация".to_owned(),
+                                        _ => "Фотография".to_owned(),
+                                    }
+                                } else {
+                                    String::new()
+                                }
+                            })
                             .unwrap_or_else(|| {
                                 if *online {
                                     "в сети".to_owned()
                                 } else {
                                     "не в сети".to_owned()
                                 }
-                            });
+                            })
+                        };
                         let time = last.map(|m| m.time.as_str()).unwrap_or("");
                         let unread = self.unread.get(peer_id).copied().unwrap_or(0);
                         let initial = first_initial(peer_name);
@@ -1775,6 +2047,16 @@ impl LanGramApp {
                         ) {
                             actions.select_chat = Some(peer_id.clone());
                         }
+                    }
+                    if !shown_any && !query.is_empty() {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("Чаты не найдены")
+                                    .size(13.0)
+                                    .color(pal.text_muted),
+                            );
+                        });
                     }
                 }
             });
@@ -1883,8 +2165,8 @@ impl LanGramApp {
                         ui.label(egui::RichText::new(&header_sub).size(12.0).color(sub_col));
                     });
 
-                    if is_mobile {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_mobile {
                             if ui
                                 .add_sized(
                                     [36.0, 36.0],
@@ -1923,9 +2205,70 @@ impl LanGramApp {
                             {
                                 actions.toggle_kb = Some(KbTarget::Chat);
                             }
-                        });
-                    }
+                        }
+                        let search_sz = if is_mobile { 36.0 } else { 30.0 };
+                        if ui
+                            .add_sized(
+                                [if is_mobile { 46.0 } else { 52.0 }, search_sz],
+                                egui::Button::new(
+                                    egui::RichText::new("Поиск")
+                                        .size(11.0)
+                                        .color(if self.show_msg_search {
+                                            egui::Color32::WHITE
+                                        } else {
+                                            pal.text_muted
+                                        }),
+                                )
+                                .fill(if self.show_msg_search {
+                                    pal.accent
+                                } else {
+                                    pal.bg_input
+                                })
+                                .rounding(egui::Rounding::same(8.0)),
+                            )
+                            .on_hover_text("Поиск по сообщениям в этом чате")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            actions.toggle_msg_search = true;
+                        }
+                    });
                 });
+                if self.show_msg_search {
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(pal.bg_input)
+                        .rounding(egui::Rounding::same(9.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 24.0).max(80.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.msg_search)
+                                        .frame(false)
+                                        .desired_width(w)
+                                        .hint_text(
+                                            egui::RichText::new("Поиск по сообщениям...")
+                                                .size(12.5)
+                                                .color(pal.text_muted),
+                                        ),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("×")
+                                                .size(14.0)
+                                                .color(pal.text_muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.toggle_msg_search = true;
+                                }
+                            });
+                        });
+                }
             });
 
         let kb_open_chat = self.show_soft_kb && self.kb_target == KbTarget::Chat;
@@ -1936,6 +2279,54 @@ impl LanGramApp {
                     .inner_margin(egui::Margin::symmetric(8.0, 8.0)),
             )
             .show_inside(ui, |ui| {
+                if let Some((chat_id, reply)) = &self.replying_to {
+                    if chat_id == &self.selected_chat {
+                        ui.horizontal(|ui| {
+                            let (bar_r, _) = ui.allocate_exact_size(
+                                egui::vec2(3.0, 26.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                bar_r,
+                                egui::Rounding::same(1.5),
+                                pal.accent,
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(
+                                    egui::RichText::new(format!("Ответ · {}", reply.sender_name))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(pal.accent),
+                                );
+                                ui.label(
+                                    egui::RichText::new(truncate_chars(&reply.preview, 44))
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("×")
+                                                    .size(15.0)
+                                                    .color(pal.text_muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.cancel_reply = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
                 if let Some((chat_id, _)) = &self.editing_msg {
                     if chat_id == &self.selected_chat {
                         ui.horizontal(|ui| {
@@ -2041,6 +2432,34 @@ impl LanGramApp {
                         .clicked()
                     {
                         actions.toggle_emoji_picker = true;
+                    }
+
+                    ui.add_space(4.0);
+                    let attach_d = if is_mobile { 36.0 } else { 32.0 };
+                    let (at_rect, at_resp) = ui.allocate_exact_size(
+                        egui::vec2(attach_d, attach_d),
+                        egui::Sense::click(),
+                    );
+                    let at_bg = if at_resp.hovered() {
+                        pal.bg_hover
+                    } else {
+                        pal.bg_input
+                    };
+                    ui.painter()
+                        .rect_filled(at_rect, egui::Rounding::same(10.0), at_bg);
+                    ui.painter().text(
+                        at_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "+",
+                        egui::FontId::proportional(20.0),
+                        pal.accent,
+                    );
+                    if at_resp
+                        .on_hover_text("Прикрепить фото, GIF или видео")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        actions.pick_media = true;
                     }
 
                     ui.add_space(4.0);
@@ -2229,6 +2648,11 @@ impl LanGramApp {
         let msgs = self.messages.get(&self.selected_chat).cloned();
         let my_id = self.net.my_id.clone();
         let selected_chat_id = self.selected_chat.clone();
+        let msg_query = if self.show_msg_search {
+            self.msg_search.trim().to_lowercase()
+        } else {
+            String::new()
+        };
         egui::ScrollArea::vertical()
             .id_source(("messages_scroll", &self.selected_chat))
             .auto_shrink([false, false])
@@ -2237,7 +2661,21 @@ impl LanGramApp {
                 ui.add_space(10.0);
                 match msgs.as_ref() {
                     Some(list) if !list.is_empty() => {
+                        let mut matched_count = 0usize;
                         for (idx, msg) in list.iter().enumerate() {
+                            if !msg_query.is_empty() {
+                                let in_text = msg.text.to_lowercase().contains(&msg_query);
+                                let in_sender = msg.sender_name.to_lowercase().contains(&msg_query);
+                                let in_file = msg
+                                    .media
+                                    .as_ref()
+                                    .map(|m| m.filename.to_lowercase().contains(&msg_query))
+                                    .unwrap_or(false);
+                                if !in_text && !in_sender && !in_file {
+                                    continue;
+                                }
+                            }
+                            matched_count += 1;
                             let sender_tex = self
                                 .avatar_textures
                                 .get(&msg.sender_id)
@@ -2252,6 +2690,8 @@ impl LanGramApp {
                                 idx,
                                 &mut self.emoji_atlas,
                                 sender_tex,
+                                &mut self.media_cache,
+                                &self.data_dir,
                             );
                             if let Some(ev) = ev {
                                 match ev {
@@ -2275,25 +2715,69 @@ impl LanGramApp {
                                         actions.delete_msg =
                                             Some((selected_chat_id.clone(), msg.msg_id));
                                     }
+                                    BubbleEvent::Reply => {
+                                        let prev = if !msg.text.trim().is_empty() {
+                                            truncate_chars(&msg.text, 56)
+                                        } else if let Some(att) = &msg.media {
+                                            match att.kind.as_str() {
+                                                "video" => format!("Видео: {}", att.filename),
+                                                "gif" => "GIF-анимация".to_owned(),
+                                                _ => "Фотография".to_owned(),
+                                            }
+                                        } else {
+                                            String::new()
+                                        };
+                                        actions.start_reply = Some((
+                                            selected_chat_id.clone(),
+                                            ReplyRef {
+                                                msg_id: msg.msg_id,
+                                                sender_name: msg.sender_name.clone(),
+                                                preview: prev,
+                                            },
+                                        ));
+                                    }
+                                    BubbleEvent::OpenMedia(att) => {
+                                        actions.open_media_viewer = Some(att);
+                                    }
+                                    BubbleEvent::OpenExternalMedia(att) => {
+                                        actions.open_external_media = Some(att);
+                                    }
                                 }
                             }
                             ui.add_space(4.0);
                         }
+                        if matched_count == 0 && !msg_query.is_empty() {
+                            ui.add_space(40.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Сообщений по запросу не найдено")
+                                        .size(13.0)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        }
                     }
                     _ => {
                         let h = ui.available_height();
-                        ui.add_space((h * 0.4).max(20.0));
+                        ui.add_space((h * 0.36).max(24.0));
                         ui.vertical_centered(|ui| {
                             egui::Frame::none()
                                 .fill(pal.bg_panel)
-                                .rounding(egui::Rounding::same(12.0))
-                                .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                                .rounding(egui::Rounding::same(14.0))
+                                .inner_margin(egui::Margin::symmetric(18.0, 12.0))
                                 .show(ui, |ui| {
                                     ui.label(
+                                        egui::RichText::new("Здесь пока тихо")
+                                            .size(14.0)
+                                            .strong()
+                                            .color(pal.text),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
                                         egui::RichText::new(
-                                            "Здесь пока нет сообщений. Напишите первым!",
+                                            "Напишите первое сообщение или нажмите «+» для отправки фото, GIF или видео",
                                         )
-                                        .size(13.0)
+                                        .size(12.0)
                                         .color(pal.text_muted),
                                     );
                                 });
@@ -2638,8 +3122,11 @@ impl LanGramApp {
                                         time: "18:45".to_owned(),
                                         outgoing: false,
                                         failed: false,
+                                        delivered: true,
                                         edited: false,
                                         reactions: HashMap::new(),
+                                        reply_to: None,
+                                        media: None,
                                         created_at: Instant::now()
                                             .checked_sub(Duration::from_secs(10))
                                             .unwrap_or_else(Instant::now),
@@ -2652,8 +3139,11 @@ impl LanGramApp {
                                         time: "18:46".to_owned(),
                                         outgoing: true,
                                         failed: false,
+                                        delivered: true,
                                         edited: false,
                                         reactions: HashMap::new(),
+                                        reply_to: None,
+                                        media: None,
                                         created_at: Instant::now()
                                             .checked_sub(Duration::from_secs(10))
                                             .unwrap_or_else(Instant::now),
@@ -2668,6 +3158,8 @@ impl LanGramApp {
                                         9001,
                                         &mut self.emoji_atlas,
                                         None,
+                                        &mut self.media_cache,
+                                        &self.data_dir,
                                     );
                                     ui.add_space(4.0);
                                     let _ = draw_message_bubble(
@@ -2680,6 +3172,8 @@ impl LanGramApp {
                                         9002,
                                         &mut self.emoji_atlas,
                                         None,
+                                        &mut self.media_cache,
+                                        &self.data_dir,
                                     );
                                 });
                         });
@@ -2921,6 +3415,32 @@ impl LanGramApp {
                             });
                         });
 
+                        ui.add_space(12.0);
+
+                        settings_card(ui, pal, "О приложении", |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("LANgram v{}", APP_VERSION))
+                                    .size(14.0)
+                                    .strong()
+                                    .color(pal.text),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Локальный мессенджер в Wi-Fi сети для Linux и Android. Без серверов и без интернета.",
+                                )
+                                .size(12.5)
+                                .color(pal.text_muted),
+                            );
+                            ui.add_space(6.0);
+                            ui.hyperlink_to(
+                                egui::RichText::new("github.com/Cactusoid12/LANgram")
+                                    .size(12.5)
+                                    .color(pal.accent),
+                                "https://github.com/Cactusoid12/LANgram",
+                            );
+                        });
+
                         ui.add_space(20.0);
                     });
             });
@@ -3021,14 +3541,48 @@ impl LanGramApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Копировать")
+                                            egui::RichText::new("Ответить")
                                                 .size(12.5)
-                                                .color(pal.text),
+                                                .color(pal.accent),
                                         )
                                         .fill(pal.bg_input)
                                         .rounding(egui::Rounding::same(8.0)),
                                     )
                                     .clicked()
+                                {
+                                    let sender_name = self
+                                        .messages
+                                        .get(&chat_id)
+                                        .and_then(|q| q.iter().find(|m| m.msg_id == *msg_id))
+                                        .map(|m| m.sender_name.clone())
+                                        .unwrap_or_else(|| "Сообщение".to_owned());
+                                    let preview = if !text.trim().is_empty() {
+                                        truncate_chars(text, 56)
+                                    } else {
+                                        "Медиафайл".to_owned()
+                                    };
+                                    actions.start_reply = Some((
+                                        chat_id.clone(),
+                                        ReplyRef {
+                                            msg_id: *msg_id,
+                                            sender_name,
+                                            preview,
+                                        },
+                                    ));
+                                    actions.close_msg_actions = true;
+                                }
+                                if !text.trim().is_empty()
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Копировать")
+                                                    .size(12.5)
+                                                    .color(pal.text),
+                                            )
+                                            .fill(pal.bg_input)
+                                            .rounding(egui::Rounding::same(8.0)),
+                                        )
+                                        .clicked()
                                 {
                                     actions.copy_text = Some(text.clone());
                                     actions.close_msg_actions = true;
@@ -3150,7 +3704,7 @@ impl LanGramApp {
                     });
             });
     }
-    fn start_avatar_picker(&mut self, ctx: &egui::Context) {
+    fn start_avatar_picker(&mut self, _ctx: &egui::Context) {
         if let Some(ime) = &self.native_ime {
             ime.pick_avatar();
             return;
@@ -3159,7 +3713,7 @@ impl LanGramApp {
         {
             let (tx, rx) = mpsc::channel();
             self.desktop_avatar_rx = Some(rx);
-            let ctx = ctx.clone();
+            let ctx = _ctx.clone();
             std::thread::spawn(move || {
                 let output = std::process::Command::new("zenity")
                     .args([
@@ -3179,6 +3733,248 @@ impl LanGramApp {
                 }
             });
         }
+    }
+
+    fn start_media_picker(&mut self, _ctx: &egui::Context) {
+        if let Some(ime) = &self.native_ime {
+            ime.pick_media();
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let (tx, rx) = mpsc::channel();
+            self.desktop_media_rx = Some(rx);
+            let ctx = _ctx.clone();
+            std::thread::spawn(move || {
+                let output = std::process::Command::new("zenity")
+                    .args([
+                        "--file-selection",
+                        "--title=Отправить фото, GIF или видео",
+                        "--file-filter=Медиа (Фото, GIF, Видео) | *.png *.jpg *.jpeg *.gif *.mp4 *.webm *.mov *.mkv *.PNG *.JPG *.JPEG *.GIF *.MP4 *.WEBM *.MOV *.MKV",
+                    ])
+                    .output();
+                if let Ok(out) = output {
+                    if out.status.success() {
+                        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                        if !path_str.is_empty() {
+                            let _ = tx.send(PathBuf::from(path_str));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn poll_media_pick(&mut self) {
+        if let Some(ime) = &self.native_ime {
+            if let Some(info) = ime.poll_picked_media() {
+                if let Some(err) = info.strip_prefix("ERR:") {
+                    self.status_notice = Some((err.to_owned(), true, Instant::now()));
+                } else {
+                    let mut parts = info.splitn(3, '\n');
+                    let kind = parts.next().unwrap_or("image").to_owned();
+                    let filename = parts.next().unwrap_or("media").to_owned();
+                    let path_str = parts.next().unwrap_or("");
+                    if let Ok(bytes) = std::fs::read(path_str) {
+                        let _ = std::fs::remove_file(path_str);
+                        self.send_media_attachment(kind, filename, bytes);
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &self.desktop_media_rx {
+            if let Ok(path) = rx.try_recv() {
+                self.desktop_media_rx = None;
+                match media::prepare_desktop_media(&path) {
+                    Ok((kind, filename, bytes)) => {
+                        self.send_media_attachment(kind, filename, bytes);
+                    }
+                    Err(e) => {
+                        self.status_notice = Some((e, true, Instant::now()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_media_attachment(&mut self, kind: String, filename: String, bytes: Vec<u8>) {
+        let chat_id = self.selected_chat.clone();
+        let is_group = chat_id == GENERAL_CHAT_ID;
+        let targets: Vec<SocketAddr> = if is_group {
+            self.peers
+                .values()
+                .filter(|p| p.online)
+                .map(|p| p.addr)
+                .collect()
+        } else if let Some(peer) = self.peers.get(&chat_id) {
+            vec![peer.addr]
+        } else {
+            Vec::new()
+        };
+
+        let failed = !is_group && targets.is_empty();
+        let msg_id = self.net.next_msg_id();
+        let size_bytes = bytes.len() as u64;
+        let Some(local_file) = media::save_media_file(&self.data_dir, msg_id, &filename, &bytes)
+        else {
+            self.status_notice = Some((
+                "Не удалось сохранить медиафайл локально".to_owned(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        };
+
+        let caption = self.draft.trim().to_owned();
+        if !caption.is_empty() {
+            self.draft.clear();
+            self.drafts.remove(&chat_id);
+        }
+        let reply_to = self
+            .replying_to
+            .as_ref()
+            .filter(|(cid, _)| cid == &chat_id)
+            .map(|(_, r)| r.clone());
+        if reply_to.is_some() {
+            self.replying_to = None;
+        }
+
+        let attachment = MediaAttachment {
+            kind: kind.clone(),
+            filename: filename.clone(),
+            local_file,
+            size_bytes,
+        };
+
+        self.push_message(
+            &chat_id,
+            ChatMessage {
+                msg_id,
+                sender_id: self.net.my_id.clone(),
+                sender_name: self.settings.device_name.clone(),
+                text: caption.clone(),
+                time: now_hhmm(),
+                outgoing: true,
+                failed,
+                delivered: false,
+                edited: false,
+                reactions: HashMap::new(),
+                reply_to: reply_to.clone(),
+                media: Some(attachment),
+                created_at: Instant::now(),
+            },
+            false,
+        );
+
+        if !targets.is_empty() {
+            self.net.send_media(
+                chat_id, msg_id, targets, is_group, kind, filename, caption, bytes, reply_to,
+            );
+        }
+    }
+
+    fn open_external_media_attachment(&self, att: &MediaAttachment) {
+        let mime = media::mime_for(&att.kind, &att.filename);
+        if let Some(ime) = &self.native_ime {
+            ime.open_external_media(&att.local_file, mime);
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(dir) = &self.data_dir {
+                let path = dir.join("media").join(&att.local_file);
+                let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+            }
+        }
+    }
+
+    fn render_media_viewer(&mut self, ctx: &egui::Context, pal: Palette, actions: &mut UiActions) {
+        let Some(att) = self.media_viewer.clone() else {
+            return;
+        };
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("media_viewer_overlay"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    bg_rect,
+                    egui::Rounding::ZERO,
+                    egui::Color32::from_black_alpha(225),
+                );
+                if bg_resp.clicked() {
+                    actions.close_media_viewer = true;
+                }
+
+                // Top bar with filename & close/open buttons
+                let top_rect = egui::Rect::from_min_size(
+                    egui::pos2(screen.left() + 14.0, screen.top() + 44.0),
+                    egui::vec2(screen.width() - 28.0, 42.0),
+                );
+                ui.allocate_ui_at_rect(top_rect, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(truncate_chars(&att.filename, 28))
+                                .size(14.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Закрыть")
+                                            .size(13.0)
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(pal.danger)
+                                    .rounding(egui::Rounding::same(8.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.close_media_viewer = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Открыть")
+                                            .size(13.0)
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(pal.accent)
+                                    .rounding(egui::Rounding::same(8.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.open_external_media = Some(att.clone());
+                            }
+                        });
+                    });
+                });
+
+                // Centered full image / animated GIF
+                if let Some((tex_id, [w, h])) =
+                    self.media_cache.get_texture(ctx, &self.data_dir, &att)
+                {
+                    let max_w = (screen.width() - 32.0).max(100.0);
+                    let max_h = (screen.height() - 140.0).max(100.0);
+                    let scale = (max_w / w.max(1.0)).min(max_h / h.max(1.0)).min(2.5);
+                    let disp = egui::vec2(w * scale, h * scale);
+                    let img_rect = egui::Rect::from_center_size(
+                        egui::pos2(screen.center().x, screen.center().y + 16.0),
+                        disp,
+                    );
+                    ui.painter().image(
+                        tex_id,
+                        img_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+            });
     }
 
     fn poll_avatar_pick(&mut self, ctx: &egui::Context) {
@@ -3488,6 +4284,7 @@ impl eframe::App for LanGramApp {
 
         self.poll_network(ctx);
         self.poll_avatar_pick(ctx);
+        self.poll_media_pick();
         self.poll_updates(ctx);
 
         let total_unread: usize = self.unread.values().sum();
@@ -3582,6 +4379,7 @@ impl eframe::App for LanGramApp {
         }
 
         self.render_toast(ctx, pal, &mut actions);
+        self.render_media_viewer(ctx, pal, &mut actions);
         self.render_msg_action_sheet(ctx, pal, is_mobile, &mut actions);
 
         // Опрос нативного Android-окна ввода (полная поддержка кириллицы/эмодзи/подсказок)
@@ -3685,11 +4483,22 @@ impl eframe::App for LanGramApp {
 
         // Навигация и остальные действия
         if let Some(chat_id) = actions.select_chat {
+            if self.selected_chat != chat_id {
+                if !self.draft.trim().is_empty() {
+                    self.drafts.insert(self.selected_chat.clone(), self.draft.clone());
+                } else {
+                    self.drafts.remove(&self.selected_chat);
+                }
+                self.draft = self.drafts.get(&chat_id).cloned().unwrap_or_default();
+                self.show_msg_search = false;
+                self.msg_search.clear();
+            }
             self.selected_chat = chat_id.clone();
             self.unread.remove(&chat_id);
             self.show_settings = false;
             self.mobile_in_chat = true;
             self.show_soft_kb = false;
+            self.show_emoji_picker = false;
             self.msg_action_target = None;
             self.editing_msg = None;
             self.edit_draft.clear();
@@ -3713,7 +4522,13 @@ impl eframe::App for LanGramApp {
             }
         }
         if actions.go_back {
+            if !self.draft.trim().is_empty() {
+                self.drafts.insert(self.selected_chat.clone(), self.draft.clone());
+            } else {
+                self.drafts.remove(&self.selected_chat);
+            }
             self.show_soft_kb = false;
+            self.show_emoji_picker = false;
             self.hide_native_ime();
             self.swipe_origin = None;
             if self.show_settings {
@@ -3764,6 +4579,34 @@ impl eframe::App for LanGramApp {
         }
         if actions.dismiss_update_banner {
             self.update_banner_dismissed = true;
+        }
+        if actions.pick_media {
+            self.show_emoji_picker = false;
+            self.start_media_picker(ctx);
+        }
+        if let Some((cid, reply)) = actions.start_reply {
+            self.replying_to = Some((cid, reply));
+            if !is_mobile {
+                self.focus_input = true;
+            }
+        }
+        if actions.cancel_reply {
+            self.replying_to = None;
+        }
+        if actions.toggle_msg_search {
+            self.show_msg_search = !self.show_msg_search;
+            if !self.show_msg_search {
+                self.msg_search.clear();
+            }
+        }
+        if let Some(att) = actions.open_media_viewer {
+            self.media_viewer = Some(att);
+        }
+        if let Some(att) = actions.open_external_media {
+            self.open_external_media_attachment(&att);
+        }
+        if actions.close_media_viewer {
+            self.media_viewer = None;
         }
         if let Some(theme) = actions.set_theme {
             self.settings.theme = theme;
@@ -4215,6 +5058,9 @@ enum BubbleEvent {
     ToggleReaction(String),
     Edit,
     Delete,
+    Reply,
+    OpenMedia(MediaAttachment),
+    OpenExternalMedia(MediaAttachment),
 }
 
 fn draw_message_bubble(
@@ -4227,6 +5073,8 @@ fn draw_message_bubble(
     idx: usize,
     emoji_atlas: &mut EmojiAtlas,
     sender_avatar: Option<egui::TextureId>,
+    media_cache: &mut MediaCache,
+    data_dir: &Option<PathBuf>,
 ) -> Option<BubbleEvent> {
     let show_sender_av = is_group && !msg.outgoing;
     let av_r = 13.0_f32;
@@ -4248,8 +5096,51 @@ fn draw_message_bubble(
         None
     };
 
-    let has_emoji = crate::emoji::contains_known_emoji(&msg.text);
-    let msg_galley = if !has_emoji {
+    // Optional reply quote block
+    let reply_galleys = msg.reply_to.as_ref().map(|r| {
+        let rw = (max_text_w - 14.0).max(80.0);
+        let g_name = ui.painter().layout(
+            r.sender_name.clone(),
+            egui::FontId::proportional(11.0),
+            pal.accent,
+            rw,
+        );
+        let g_prev = ui.painter().layout(
+            truncate_chars(&r.preview, 60),
+            egui::FontId::proportional(11.5),
+            pal.text_muted,
+            rw,
+        );
+        (g_name, g_prev)
+    });
+
+    // Optional media preview (image / animated GIF / video card)
+    let media_tex = msg.media.as_ref().and_then(|att| {
+        if att.kind == "video" {
+            None
+        } else {
+            media_cache.get_texture(ui.ctx(), data_dir, att)
+        }
+    });
+    let (media_w, media_h) = if let Some(att) = &msg.media {
+        if att.kind == "video" {
+            (max_text_w.min(220.0), 54.0_f32)
+        } else if let Some((_, [tw, th])) = media_tex {
+            let max_mw = max_text_w.min(230.0);
+            let max_mh = 230.0_f32;
+            let scale = (max_mw / tw.max(1.0)).min(max_mh / th.max(1.0)).min(1.0);
+            ((tw * scale).max(60.0), (th * scale).max(60.0))
+        } else {
+            (max_text_w.min(200.0), 46.0_f32)
+        }
+    } else {
+        (0.0, 0.0)
+    };
+    let media_total_h = if media_h > 0.0 { media_h + 6.0 } else { 0.0 };
+
+    let has_text = !msg.text.is_empty();
+    let has_emoji = has_text && crate::emoji::contains_known_emoji(&msg.text);
+    let msg_galley = if has_text && !has_emoji {
         Some(ui.painter().layout(
             msg.text.clone(),
             egui::FontId::proportional(font_size),
@@ -4266,7 +5157,14 @@ fn draw_message_bubble(
     };
 
     let meta_str = if msg.failed {
-        format!("{}  не доставлено", msg.time)
+        format!("{}  !", msg.time)
+    } else if msg.outgoing {
+        let ticks = if msg.delivered { "✓✓" } else { "✓" };
+        if msg.edited {
+            format!("изм. {} {}", msg.time, ticks)
+        } else {
+            format!("{} {}", msg.time, ticks)
+        }
     } else if msg.edited {
         format!("изм. {}", msg.time)
     } else {
@@ -4291,6 +5189,11 @@ fn draw_message_bubble(
         .as_ref()
         .map(|g| g.size().y + 2.0)
         .unwrap_or(0.0);
+    let (reply_w, reply_h) = if let Some((ref gn, ref gp)) = reply_galleys {
+        (gn.size().x.max(gp.size().x) + 14.0, gn.size().y + gp.size().y + 8.0)
+    } else {
+        (0.0, 0.0)
+    };
     let (msg_w, msg_h) = if let Some(ref g) = msg_galley {
         (g.size().x, g.size().y)
     } else if let Some(ref el) = emoji_layout {
@@ -4298,10 +5201,21 @@ fn draw_message_bubble(
     } else {
         (0.0, 0.0)
     };
-    let content_w = msg_w.max(sender_w).max(time_galley.size().x);
+    let content_w = msg_w
+        .max(sender_w)
+        .max(reply_w)
+        .max(media_w)
+        .max(time_galley.size().x);
 
     let bubble_w = content_w + pad_x * 2.0;
-    let bubble_h = pad_y + sender_h + msg_h + 3.0 + time_galley.size().y + pad_y;
+    let bubble_h = pad_y
+        + sender_h
+        + reply_h
+        + media_total_h
+        + msg_h
+        + 3.0
+        + time_galley.size().y
+        + pad_y;
 
     let (row_rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), bubble_h + 2.0),
@@ -4382,6 +5296,106 @@ fn draw_message_bubble(
             .galley(egui::pos2(bubble_rect.left() + pad_x, y), sg, sg_col);
         y += sender_h;
     }
+
+    if let Some((gn, gp)) = reply_galleys {
+        let q_rect = egui::Rect::from_min_size(
+            egui::pos2(bubble_rect.left() + pad_x, y),
+            egui::vec2(content_w, reply_h - 4.0),
+        );
+        ui.painter().rect_filled(
+            q_rect,
+            egui::Rounding::same(6.0),
+            egui::Color32::from_black_alpha(30).gamma_multiply(ease),
+        );
+        let bar = egui::Rect::from_min_size(q_rect.min, egui::vec2(3.0, q_rect.height()));
+        ui.painter()
+            .rect_filled(bar, egui::Rounding::same(1.5), pal.accent.gamma_multiply(ease));
+        ui.painter().galley(
+            egui::pos2(q_rect.left() + 8.0, q_rect.top() + 2.0),
+            gn,
+            pal.accent.gamma_multiply(ease),
+        );
+        let gn_h = q_rect.height() * 0.45;
+        ui.painter().galley(
+            egui::pos2(q_rect.left() + 8.0, q_rect.top() + 2.0 + gn_h),
+            gp,
+            pal.text_muted.gamma_multiply(ease),
+        );
+        y += reply_h;
+    }
+
+    let mut media_rect_opt: Option<egui::Rect> = None;
+    if let Some(att) = &msg.media {
+        let m_rect = egui::Rect::from_min_size(
+            egui::pos2(bubble_rect.left() + pad_x, y),
+            egui::vec2(media_w, media_h),
+        );
+        media_rect_opt = Some(m_rect);
+        if let Some((tex_id, _)) = media_tex {
+            ui.painter().image(
+                tex_id,
+                m_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE.gamma_multiply(ease),
+            );
+            if att.kind == "gif" {
+                let badge = egui::Rect::from_min_size(
+                    egui::pos2(m_rect.left() + 6.0, m_rect.top() + 6.0),
+                    egui::vec2(32.0, 18.0),
+                );
+                ui.painter().rect_filled(
+                    badge,
+                    egui::Rounding::same(5.0),
+                    egui::Color32::from_black_alpha(160),
+                );
+                ui.painter().text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "GIF",
+                    egui::FontId::proportional(10.5),
+                    egui::Color32::WHITE,
+                );
+            }
+        } else {
+            // Video card or missing media placeholder
+            ui.painter().rect_filled(
+                m_rect,
+                egui::Rounding::same(10.0),
+                egui::Color32::from_black_alpha(42).gamma_multiply(ease),
+            );
+            let play_c = egui::pos2(m_rect.left() + 24.0, m_rect.center().y);
+            ui.painter()
+                .circle_filled(play_c, 16.0, pal.accent.gamma_multiply(ease));
+            let play_tri = vec![
+                egui::pos2(play_c.x - 4.0, play_c.y - 6.0),
+                egui::pos2(play_c.x + 7.0, play_c.y),
+                egui::pos2(play_c.x - 4.0, play_c.y + 6.0),
+            ];
+            ui.painter()
+                .add(egui::Shape::convex_polygon(play_tri, egui::Color32::WHITE, egui::Stroke::NONE));
+            ui.painter().text(
+                egui::pos2(m_rect.left() + 48.0, m_rect.top() + 14.0),
+                egui::Align2::LEFT_CENTER,
+                truncate_chars(&att.filename, 20),
+                egui::FontId::proportional(12.5),
+                pal.text.gamma_multiply(ease),
+            );
+            let sub = format!(
+                "{} · {}",
+                if att.kind == "video" { "Видео" } else { "Файл" },
+                media::format_size(att.size_bytes)
+            );
+            ui.painter().text(
+                egui::pos2(m_rect.left() + 48.0, m_rect.top() + 34.0),
+                egui::Align2::LEFT_CENTER,
+                sub,
+                egui::FontId::proportional(11.0),
+                pal.text_muted.gamma_multiply(ease),
+            );
+        }
+        y += media_total_h;
+    }
+
     if let Some(g) = msg_galley {
         ui.painter().galley(
             egui::pos2(bubble_rect.left() + pad_x, y),
@@ -4404,12 +5418,30 @@ fn draw_message_bubble(
         .galley(egui::pos2(time_x, y), time_galley, meta_col.gamma_multiply(ease));
 
     let mut event = None;
+    if let (Some(att), Some(m_rect)) = (&msg.media, media_rect_opt) {
+        let m_resp = ui.interact(
+            m_rect,
+            ui.id().with(("media", idx, msg.msg_id)),
+            egui::Sense::click(),
+        );
+        if m_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            if att.kind == "video" {
+                event = Some(BubbleEvent::OpenExternalMedia(att.clone()));
+            } else {
+                event = Some(BubbleEvent::OpenMedia(att.clone()));
+            }
+        }
+    }
+
     let resp = ui.interact(
         bubble_rect,
         ui.id().with(("msg", idx, msg.msg_id)),
         egui::Sense::click(),
     );
-    if resp.clicked() {
+    if event.is_none() && resp.clicked() {
         event = Some(BubbleEvent::OpenActions);
     }
     resp.context_menu(|ui| {
@@ -4443,12 +5475,22 @@ fn draw_message_bubble(
             }
         });
         ui.separator();
-        if ui.button("Копировать текст").clicked() {
+        if ui.button("Ответить").clicked() {
+            event = Some(BubbleEvent::Reply);
+            ui.close_menu();
+        }
+        if !msg.text.is_empty() && ui.button("Копировать текст").clicked() {
             event = Some(BubbleEvent::Copy(msg.text.clone()));
             ui.close_menu();
         }
+        if let Some(att) = &msg.media {
+            if ui.button("Открыть медиафайл").clicked() {
+                event = Some(BubbleEvent::OpenExternalMedia(att.clone()));
+                ui.close_menu();
+            }
+        }
         if msg.outgoing {
-            if ui.button("Изменить").clicked() {
+            if !msg.text.is_empty() && ui.button("Изменить").clicked() {
                 event = Some(BubbleEvent::Edit);
                 ui.close_menu();
             }

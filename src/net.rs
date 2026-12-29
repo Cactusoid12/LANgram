@@ -9,7 +9,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DISCOVERY_PORT: u16 = 45821;
-const MAX_MSG_BYTES: u64 = 128 * 1024;
+const MAX_MSG_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ReplyRef {
+    pub msg_id: u64,
+    pub sender_name: String,
+    pub preview: String,
+}
 const HEARTBEAT_SECS: u64 = 2;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -33,6 +40,23 @@ enum WireMsg {
         from_port: u16,
         is_group: bool,
         text: String,
+        #[serde(default)]
+        reply_to: Option<ReplyRef>,
+    },
+    MediaMsg {
+        msg_id: u64,
+        from_id: String,
+        from_name: String,
+        #[serde(default)]
+        from_port: u16,
+        is_group: bool,
+        media_kind: String,
+        filename: String,
+        #[serde(default)]
+        caption: String,
+        data_b64: String,
+        #[serde(default)]
+        reply_to: Option<ReplyRef>,
     },
     SyncRequest {
         from_id: String,
@@ -113,7 +137,26 @@ pub enum NetEvent {
         from_port: u16,
         is_group: bool,
         text: String,
+        reply_to: Option<ReplyRef>,
         bg_notified: bool,
+    },
+    MediaReceived {
+        msg_id: u64,
+        from_id: String,
+        from_name: String,
+        from_ip: IpAddr,
+        from_port: u16,
+        is_group: bool,
+        kind: String,
+        filename: String,
+        caption: String,
+        bytes: Vec<u8>,
+        reply_to: Option<ReplyRef>,
+        bg_notified: bool,
+    },
+    MessageDelivered {
+        chat_id: String,
+        msg_id: u64,
     },
     SendFailed {
         chat_id: String,
@@ -342,6 +385,7 @@ impl NetHandle {
                             }
                         }
                         WireMsg::Chat { .. }
+                        | WireMsg::MediaMsg { .. }
                         | WireMsg::SyncRequest { .. }
                         | WireMsg::SyncBatch { .. }
                         | WireMsg::PeerList { .. }
@@ -579,6 +623,7 @@ impl NetHandle {
         targets: Vec<SocketAddr>,
         is_group: bool,
         text: String,
+        reply_to: Option<ReplyRef>,
     ) {
         if targets.is_empty() {
             return;
@@ -592,6 +637,7 @@ impl NetHandle {
             from_port: self.tcp_port,
             is_group,
             text,
+            reply_to,
         };
         let Ok(mut payload) = serde_json::to_string(&packet) else {
             return;
@@ -606,12 +652,73 @@ impl NetHandle {
             let chat_id = chat_id.clone();
             thread::spawn(move || {
                 let ok = send_tcp_bytes(addr, &bytes).is_ok();
-                if !ok && !is_group {
+                if ok {
+                    let _ = tx.send(NetEvent::MessageDelivered { chat_id, msg_id });
+                    ctx.request_repaint();
+                } else if !is_group {
                     let _ = tx.send(NetEvent::SendFailed { chat_id, msg_id });
                     ctx.request_repaint();
                 }
             });
         }
+    }
+
+    pub fn send_media(
+        &self,
+        chat_id: String,
+        msg_id: u64,
+        targets: Vec<SocketAddr>,
+        is_group: bool,
+        kind: String,
+        filename: String,
+        caption: String,
+        raw_bytes: Vec<u8>,
+        reply_to: Option<ReplyRef>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let from_id = self.my_id.clone();
+        let from_name = self.my_name.lock().map(|n| n.clone()).unwrap_or_default();
+        let tcp_port = self.tcp_port;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let data_b64 = b64_encode(&raw_bytes);
+            let packet = WireMsg::MediaMsg {
+                msg_id,
+                from_id,
+                from_name,
+                from_port: tcp_port,
+                is_group,
+                media_kind: kind,
+                filename,
+                caption,
+                data_b64,
+                reply_to,
+            };
+            let Ok(mut payload) = serde_json::to_string(&packet) else {
+                return;
+            };
+            payload.push('\n');
+            let bytes = Arc::new(payload.into_bytes());
+            for addr in targets {
+                let bytes = Arc::clone(&bytes);
+                let tx = tx.clone();
+                let ctx = ctx.clone();
+                let chat_id = chat_id.clone();
+                thread::spawn(move || {
+                    let ok = send_tcp_bytes_timeout(addr, &bytes, Duration::from_secs(20)).is_ok();
+                    if ok {
+                        let _ = tx.send(NetEvent::MessageDelivered { chat_id, msg_id });
+                        ctx.request_repaint();
+                    } else if !is_group {
+                        let _ = tx.send(NetEvent::SendFailed { chat_id, msg_id });
+                        ctx.request_repaint();
+                    }
+                });
+            }
+        });
     }
 
     pub fn send_edit(
@@ -891,8 +998,8 @@ fn handle_tcp_connection(
     os_notify_enabled: &Arc<AtomicBool>,
     os_notify_preview: &Arc<AtomicBool>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(mut reply_stream) = stream.try_clone() else {
         return;
     };
@@ -947,6 +1054,7 @@ fn handle_tcp_connection(
             from_port,
             is_group,
             text,
+            reply_to,
         } => {
             if from_id != my_id {
                 let mut bg_notified = false;
@@ -979,9 +1087,71 @@ fn handle_tcp_connection(
                     from_port,
                     is_group,
                     text,
+                    reply_to,
                     bg_notified,
                 });
                 ctx.request_repaint();
+            }
+        }
+        WireMsg::MediaMsg {
+            msg_id,
+            from_id,
+            from_name,
+            from_port,
+            is_group,
+            media_kind: kind,
+            filename,
+            caption,
+            data_b64,
+            reply_to,
+        } => {
+            if from_id != my_id {
+                if let Some(bytes) = b64_decode(&data_b64) {
+                    let mut bg_notified = false;
+                    let now_ms = current_epoch_ms();
+                    let last_ui = last_ui_ms.load(Ordering::Relaxed);
+                    let ui_paused = now_ms.saturating_sub(last_ui) > 1500;
+                    if ui_paused && os_notify_enabled.load(Ordering::Relaxed) {
+                        if let Ok(guard) = bg_notify.lock() {
+                            if let Some(cb) = guard.as_ref() {
+                                let title = if is_group {
+                                    format!("Общий чат · {}", from_name)
+                                } else {
+                                    from_name.clone()
+                                };
+                                let label = match kind.as_str() {
+                                    "video" => "🎬 Видео",
+                                    "gif" => "🎞 GIF",
+                                    _ => "🖼 Фото",
+                                };
+                                let body = if os_notify_preview.load(Ordering::Relaxed)
+                                    && !caption.trim().is_empty()
+                                {
+                                    format!("{} {}", label, truncate_preview(&caption, 48))
+                                } else {
+                                    label.to_owned()
+                                };
+                                cb(&title, &body);
+                                bg_notified = true;
+                            }
+                        }
+                    }
+                    let _ = tx.send(NetEvent::MediaReceived {
+                        msg_id,
+                        from_id,
+                        from_name,
+                        from_ip: remote_addr.ip(),
+                        from_port,
+                        is_group,
+                        kind,
+                        filename,
+                        caption,
+                        bytes,
+                        reply_to,
+                        bg_notified,
+                    });
+                    ctx.request_repaint();
+                }
             }
         }
         WireMsg::Bye { id } => {
@@ -1097,8 +1267,16 @@ fn handle_tcp_connection(
 }
 
 fn send_tcp_bytes(addr: SocketAddr, bytes: &[u8]) -> std::io::Result<()> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    send_tcp_bytes_timeout(addr, bytes, Duration::from_secs(3))
+}
+
+fn send_tcp_bytes_timeout(
+    addr: SocketAddr,
+    bytes: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    let _ = stream.set_write_timeout(Some(timeout));
     stream.write_all(bytes)?;
     stream.flush()
 }

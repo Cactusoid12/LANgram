@@ -1,5 +1,6 @@
 pub mod app;
 pub mod emoji;
+pub mod media;
 pub mod net;
 
 #[cfg(target_os = "android")]
@@ -364,6 +365,62 @@ mod android_helpers {
                     Some(std::path::PathBuf::from(s))
                 }
             })
+        }
+
+        fn pick_media(&self) {
+            let Some(cls_ref) = &self.picker_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let _ = env.call_static_method(
+                    cls,
+                    "launchMedia",
+                    "(Landroid/app/Activity;)V",
+                    &[JValue::Object(activity)],
+                );
+                Some(())
+            });
+        }
+
+        fn poll_picked_media(&self) -> Option<String> {
+            let cls_ref = self.picker_class.as_ref()?;
+            with_env_and_activity(&self.app, |env, _activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let obj = env
+                    .call_static_method(cls, "pollPickedMedia", "()Ljava/lang/String;", &[])
+                    .ok()?
+                    .l()
+                    .ok()?;
+                if obj.is_null() {
+                    return None;
+                }
+                let jstr = JString::from(obj);
+                let s: String = env.get_string(&jstr).ok()?.into();
+                if s.is_empty() { None } else { Some(s) }
+            })
+        }
+
+        fn open_external_media(&self, filename: &str, mime: &str) {
+            let Some(cls_ref) = &self.picker_class else {
+                return;
+            };
+            let _ = with_env_and_activity(&self.app, |env, activity| {
+                let cls: &JClass<'_> = cls_ref.as_obj().into();
+                let j_name = env.new_string(filename).ok()?;
+                let j_mime = env.new_string(mime).ok()?;
+                let _ = env.call_static_method(
+                    cls,
+                    "openMedia",
+                    "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V",
+                    &[
+                        JValue::Object(activity),
+                        JValue::Object(&j_name),
+                        JValue::Object(&j_mime),
+                    ],
+                );
+                Some(())
+            });
         }
 
         fn bottom_inset_dp(&self) -> f32 {
